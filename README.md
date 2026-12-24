@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./org.rerdp.ReRdp.svg" alt="ReRDP logo" width="180">
+<img src="./data/org.rerdp.ReRdp.svg" alt="ReRDP logo" width="180">
 
 # ReRDP
 
