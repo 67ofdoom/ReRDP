@@ -1,0 +1,61 @@
+ReRDP 1.3
+
+New features:
+Persistent random log names for anonymous reports, shown in Settings
+Worker groups one user with multiple sessions as Session 1, Session 2 and lets you open logs per user
+Settings, Contact me form with bug reports, update ideas, safe attachments and optional logs
+Custom Cordial FPS limit from 1 to 1000 FPS per session
+Visible Check button on session cards and inside session settings
+
+Fixes:
+Better log bundles with session info and less harmless noise
+Error details now remove emails, IPs, paths and tokens too
+Sober low FPS warning when a session uses software graphics
+Revolution Macro keeps working after Flatpak ID or version changes
+Fixed file permission bugs
+Other bug fixes and stability improvements
+Added support for the new Cordial update, and it should keep working automatically in future updates
+Fixed Revolution Macro not being detected inside sessions
+
+ReRDP 1.2
+
+New features:
+Automatic optional log sending
+Per-session Cordial FPS cap in per-session settings
+Cordial profile deletion in ReRDP
+Multi-session support bug fixes and improvements
+New GUI finished
+
+Fixes:
+Fixed file permission bugs
+Other bug fixes and stability improvements
+Added support for the new Cordial update, and it should keep working automatically in future updates
+Fixed Revolution Macro not being detected inside sessions
+
+ReRDP 1.1.1
+
+Cordial Update Support
+Works with Cordial 0.35.3 and keeps working after Cordial updates
+Fixed Revolution Macro not being detected inside sessions when installed as a user Flatpak
+Cordial titlebar and pointer preferences are applied before launch again
+Fixed session profile settings allowing a local root file overwrite through symlinks
+Session logs are saved by default and unsafe log output is removed
+Anonymous logs and error reports are sent to a Cloudflare Worker every 10 minutes
+First launch asks permission for anonymous diagnostics and it can be turned off in Settings
+Per-session Cordial FPS limit from 60 to 480 FPS
+Cordial profiles can be deleted from the profile list
+Diagnose now reads logs with a size limit
+Release archives no longer include Markdown files or Python bytecode
+Other bugfixes and stability improvements
+
+ReRDP 1.1
+
+Multi-session with Cordial and Revolution Macro
+Cordial profiles, sign-in and Roblox build support
+Running one instance with Sober is still supported in Settings, Roblox client
+New GTK4 and libadwaita interface with session cards, live previews, settings, help and a getting started guide
+Other small improvements and stability fixes
+
+ReRDP 1.0
+
+Public release of ReRDP with independent desktop sessions, live previews, session management, camera fix, optional Discord reports and more
