@@ -114,6 +114,14 @@ class Retry(unittest.TestCase):
         self.assertEqual(code, -11)
         self.assertEqual(cordial_launch.subprocess.Popen.call_count, 1)
 
+    def test_cordial_output_goes_to_session_log_when_available(self):
+        handle = Mock()
+        with patch.object(cordial_launch, "_cordial_log_handle", return_value=handle):
+            code, _ = self.run_launch([0])
+        self.assertEqual(code, 0)
+        self.assertIs(cordial_launch.subprocess.Popen.call_args.kwargs["stdout"], handle)
+        self.assertIs(cordial_launch.subprocess.Popen.call_args.kwargs["stderr"], handle)
+
 
 if __name__ == "__main__":
     unittest.main()

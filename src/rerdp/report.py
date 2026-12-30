@@ -3,8 +3,11 @@
 The endpoint is a Cloudflare Worker that stores each scrubbed upload and serves
 recent reports to the owner behind an admin token. It is not a chat webhook.
 """
+import base64
 import json
 import os
+import shutil
+import time
 import re
 import urllib.error
 import urllib.parse
@@ -18,6 +21,8 @@ ENDPOINT = "https://rerdp-logs.krawiecmiki.workers.dev/report"
 INGEST_TOKEN = "0008925fe05ebf87ea0154e74e05f1952225de9a3bcf2969"
 
 FIELDS = {"subject": "ReRDP anonymous diagnostics", "logs": "logs.tar.gz"}
+MAX_PENDING = 100
+MAX_PENDING_BYTES = 200 * 1024 * 1024
 INSTALL_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 CONTACT_SAFE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".txt", ".log", ".json"}
 CONTACT_MAX_FILES = 3
@@ -109,6 +114,132 @@ def _form(url, summary, attachment, kind="periodic", detail="", token="", instal
         return result
 
 
+def pending_dir():
+    from . import settings
+    return os.path.join(os.path.dirname(settings.PATH), "pending-reports")
+
+
+def pending_count():
+    try:
+        return len([name for name in os.listdir(pending_dir()) if name.endswith(".json")])
+    except OSError:
+        return 0
+
+
+def clear_pending():
+    shutil.rmtree(pending_dir(), ignore_errors=True)
+
+
+def _prune_pending(folder):
+    try:
+        files = sorted((os.path.join(folder, name) for name in os.listdir(folder)
+                        if name.endswith(".json")), key=lambda path: os.path.getmtime(path))
+    except OSError:
+        return
+    while len(files) >= MAX_PENDING:
+        oldest = files.pop(0)
+        try:
+            os.unlink(oldest)
+        except OSError:
+            break
+    total = 0
+    sizes = []
+    for path in files:
+        try:
+            sizes.append((path, os.path.getsize(path)))
+            total += sizes[-1][1]
+        except OSError:
+            pass
+    while total > MAX_PENDING_BYTES and sizes:
+        path, size = sizes.pop(0)
+        try:
+            os.unlink(path)
+            total -= size
+        except OSError:
+            break
+
+
+def _enqueue(summary, attachment, kind, detail, install, alias, fingerprint, aliases, session):
+    folder = pending_dir()
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)
+        _prune_pending(folder)
+        record = {
+            "time": time.time(), "summary": summary, "kind": kind, "detail": detail,
+            "install": install, "alias": alias, "fingerprint": fingerprint,
+            "aliases": aliases, "session": session, "attachment": None,
+        }
+        if attachment:
+            name, blob = attachment
+            record["attachment"] = [name, base64.b64encode(blob).decode("ascii")]
+        path = os.path.join(folder, f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:10]}.json")
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(record, stream)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _flush_one(path):
+    """Try one queued report. Returns (result, retryable)."""
+    with open(path, encoding="utf-8") as stream:
+        record = json.load(stream)
+    attachment = None
+    raw = record.get("attachment")
+    if raw:
+        attachment = (raw[0], base64.b64decode(raw[1]))
+    validate(ENDPOINT)
+    result = _form(
+        ENDPOINT, record["summary"], attachment, kind=record.get("kind", "periodic"),
+        detail=record.get("detail", ""), token=INGEST_TOKEN,
+        install=record.get("install") or install_id(), alias=record.get("alias", ""),
+        fingerprint=record.get("fingerprint", ""), aliases=record.get("aliases", ""),
+        session=record.get("session", ""))
+    return result
+
+
+def flush_pending(limit=5):
+    """Send queued reports; returns (sent_count, retry_after). Stops on the first temporary failure."""
+    if not configured():
+        return 0, 0
+    folder = pending_dir()
+    try:
+        paths = sorted((os.path.join(folder, name) for name in os.listdir(folder)
+                        if name.endswith(".json")), key=lambda path: os.path.getmtime(path))
+    except OSError:
+        return 0, 0
+    sent = 0
+    for path in paths[:max(1, limit)]:
+        try:
+            validate(ENDPOINT)
+            result = _flush_one(path)
+        except urllib.error.HTTPError as error:
+            if 400 <= error.code < 500 and error.code not in (408, 425, 429):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            return sent, 300 if error.code == 429 else 60
+        except (OSError, ValueError, urllib.error.URLError):
+            return sent, 60
+        if result.status == "ok":
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            sent += 1
+        elif getattr(result, "queued", False):
+            return sent, 60
+        else:
+            return sent, max(60, result.retry_after or 60)
+    return sent, 0
+
+
 def send(user, kind="periodic", detail=""):
     """Upload one session's scrubbed logs/error. Returns delivery result or None."""
     if not ENDPOINT:
@@ -121,14 +252,29 @@ def send(user, kind="periodic", detail=""):
     label = log_alias.session_label(user)
     summary = json.dumps({"re_rdp": __display_version__, "kind": kind,
                           "session": label if attachment else ""})
+    install, alias = install_id(), log_alias.current()
+    fingerprint, aliases = log_alias.fingerprint(), "\n".join(log_alias.candidates())
+
+    def queued():
+        _enqueue(summary, attachment, kind, detail, install, alias, fingerprint, aliases, label)
+        return webhook.Delivery("retry", 60, True)
+
     try:
         validate(ENDPOINT)
-        return _form(ENDPOINT, summary, attachment, kind=kind, detail=detail,
-                     token=INGEST_TOKEN, install=install_id(), alias=log_alias.current(),
-                     fingerprint=log_alias.fingerprint(),
-                     aliases="\n".join(log_alias.candidates()), session=label)
-    except (OSError, ValueError, urllib.error.URLError):
+        result = _form(ENDPOINT, summary, attachment, kind=kind, detail=detail,
+                       token=INGEST_TOKEN, install=install, alias=alias,
+                       fingerprint=fingerprint, aliases=aliases, session=label)
+        if result.status != "ok":
+            return queued()
+        return result
+    except urllib.error.HTTPError as error:
+        if 400 <= error.code < 500 and error.code not in (408, 425, 429):
+            return webhook.Delivery("failed", 300)
+        return queued()
+    except ValueError:
         return webhook.Delivery("retry", 60)
+    except (OSError, urllib.error.URLError):
+        return queued()
 
 
 def send_contact(kind, subject, detail, discord="", anonymous=False, include_alias=True,
@@ -158,6 +304,8 @@ def send_contact(kind, subject, detail, discord="", anonymous=False, include_ali
         attachments.append((safe, blob))
     if len(attachments) > CONTACT_MAX_FILES:
         raise ValueError("attach at most 3 files")
+    if contact_type == "Bug report":
+        include_logs = True
     logs = webhook.logs_attachment(user) if include_logs and user else None
     from . import __display_version__
     summary = json.dumps({"re_rdp": __display_version__, "kind": "contact",
@@ -176,3 +324,35 @@ def send_contact(kind, subject, detail, discord="", anonymous=False, include_ali
                      session="", extra_fields=extra, files=attachments)
     except (OSError, ValueError, urllib.error.URLError):
         return webhook.Delivery("retry", 60)
+
+
+RENAME_ENDPOINT = "https://rerdp-logs.krawiecmiki.workers.dev/alias/rename"
+
+
+def rename_alias(new_alias):
+    """Ask the Worker to change this machine's log name after server checks."""
+    new_alias = str(new_alias or "").strip()
+    if not re.fullmatch(r"[A-Za-z]{4,64}", new_alias):
+        raise ValueError("new log name must be 4 to 64 letters only")
+    payload = json.dumps({"fingerprint": log_alias.fingerprint(), "alias": new_alias}).encode()
+    request = urllib.request.Request(
+        RENAME_ENDPOINT, data=payload, method="POST",
+        headers={"Content-Type": "application/json", "X-ReRDP-Token": INGEST_TOKEN,
+                 "User-Agent": "ReRDP-Report/1"})
+    try:
+        with urllib.request.build_opener(webhook.NoRedirect()).open(request, timeout=20) as response:
+            data = json.loads(response.read(64 * 1024).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as error:
+        try:
+            data = json.loads(error.read(4096).decode("utf-8", "replace"))
+            message = data.get("error") if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            message = None
+        raise ValueError(message or "the log name could not be changed") from None
+    except (OSError, ValueError, urllib.error.URLError):
+        raise ValueError("could not reach the server. Check your internet connection") from None
+    alias = data.get("alias") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not data.get("ok") or not log_alias.valid(alias):
+        raise ValueError((data or {}).get("error", "the log name could not be changed"))
+    log_alias.remember(alias)
+    return alias

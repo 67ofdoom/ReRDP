@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, installer, loginhide, camera, requirements
+from . import __version__, installer, loginhide, camera, requirements, paths
 from . import cordial_profiles
 from . import validate as V
 from .registry import Registry, listening, probe, probe_rfb
@@ -38,15 +38,23 @@ SYSTEMD = os.path.isdir("/run/systemd/system")
 LAUNCHER_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "session-launcher.sh")
 KEEPALIVE_SRC = os.path.join(os.path.dirname(LAUNCHER_SRC), "keepalive.py")
 SOBER_WINDOW_SRC = os.path.join(os.path.dirname(LAUNCHER_SRC), "sober-window.py")
+NOTIFY_BLOCK_SRC = os.path.join(os.path.dirname(LAUNCHER_SRC), "notification-blocker.py")
 CORDIAL_SHORTCUT_SRC = os.path.join(os.path.dirname(LAUNCHER_SRC), "cordial-shortcut.py")
 CORDIAL_LAUNCH_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cordial_launch.py")
 WALLPAPER_SRC = os.path.join(os.path.dirname(LAUNCHER_SRC), "rerdp-wallpaper.png")
-DESKTOP_CMD = {"mate": "mate-session", "xfce": "xfce4-session"}
+DESKTOP_CMD = {"mate": "mate-session", "xfce": "xfce4-session",
+               "cinnamon": "cinnamon-session", "lxqt": "lxqt-session"}
+DESKTOP_PROCESSES = {
+    "mate": {"mate-session", "marco"},
+    "xfce": {"xfce4-session", "xfwm4"},
+    "cinnamon": {"cinnamon-session-binary", "cinnamon"},
+    "lxqt": {"lxqt-session"},
+}
 BASE_TOOLS = ("Xvnc", "xdpyinfo", "xauth", "mcookie", "setfacl", "dbus-run-session")
 DESKTOP_READY_TIMEOUT = 75
 
 
-ROLES = {"session": {"start", "stop", "list", "autostart", "set-desktop", "rename", "diagnose", "viewer-log",
+ROLES = {"session": {"start", "stop", "list", "autostart", "set-desktop", "set-geometry", "rename", "diagnose", "viewer-log",
                      "logs"},
          # set-camera writes the system-wide /etc/rerdp/tigervnc, so it needs admin auth, not the
          # password-free session entry point (finding #6).
@@ -176,13 +184,22 @@ def user_process_names(uid):
             with open(f"/proc/{pid}/comm") as f:
                 names.add(f.read().strip())
         except OSError:
+            pass
+        # /proc/comm truncates to 15 characters; the executable name does not.
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv0 = f.read(4096).split(b"\0", 1)[0].decode(errors="replace")
+            base = os.path.basename(argv0)
+            if base:
+                names.add(base)
+        except OSError:
             continue
     return sorted(name for name in names if name)
 
 
 def has_desktop(uid, desktop):
     """Require the session manager and window manager before reporting a usable desktop."""
-    expected = {"mate": {"mate-session", "marco"}, "xfce": {"xfce4-session", "xfwm4"}}[desktop]
+    expected = DESKTOP_PROCESSES[desktop]
     return expected <= set(user_process_names(uid))
 
 
@@ -245,18 +262,31 @@ def game_gpu_env(path):
     return {"MESA_VK_DEVICE_SELECT": f"{vendor}:{device}"}
 
 
+def _node_driver(path):
+    try:
+        return os.path.basename(os.readlink(
+            f"/sys/class/drm/{os.path.basename(path)}/device/driver"))
+    except OSError:
+        return ""
+
+
 def session_gpu_plan(gpu, game_gpu):
-    """Keep Xvnc off the NVIDIA node; use NVIDIA for Vulkan/3D apps in the session instead."""
-    if gpu not in ("off", "auto"):
-        try:
-            driver = os.path.basename(os.readlink(
-                f"/sys/class/drm/{os.path.basename(gpu)}/device/driver"))
-        except OSError:
-            driver = ""
-        if driver == "nvidia":
-            if game_gpu in ("auto", "", None):
-                game_gpu = gpu
-            gpu = "auto"
+    """Keep the Xvnc desktop and its games on one GPU to avoid cross-GPU DRI3 crashes."""
+    if gpu not in ("off", "auto") and _node_driver(gpu) == "nvidia":
+        if game_gpu in ("auto", "", None):
+            game_gpu = gpu
+        gpu = "auto"
+    nodes = glob.glob("/dev/dri/renderD*")
+    nvidia = next((n for n in nodes if _node_driver(n) == "nvidia"), None)
+    other = any(_node_driver(n) != "nvidia" for n in nodes)
+    if nvidia and other and gpu != "off":
+        # Xvnc dies with SIGBUS when an app on NVIDIA shares a DRI3 buffer with
+        # Xvnc on another GPU (TigerVNC #1772). Put Xvnc on the same GPU instead.
+        if game_gpu in ("auto", "", None):
+            chosen = gpu if gpu != "auto" else nvidia
+        else:
+            chosen = game_gpu
+        return chosen, chosen
     return gpu, game_gpu
 
 
@@ -264,6 +294,16 @@ def needs_render_group():
     """True when no render node is world-accessible (Fedora: 0666; others: 0660 root:render)."""
     nodes = glob.glob("/dev/dri/renderD*")
     return bool(nodes) and not any(os.stat(n).st_mode & 0o006 == 0o006 for n in nodes)
+
+
+def _ensure_gpu_groups(user, gid):
+    """Add a session account to video and render so Xvnc can open DRM devices."""
+    if not glob.glob("/dev/dri/card*") and not glob.glob("/dev/dri/renderD*"):
+        return
+    current = {grp.getgrgid(g).gr_name for g in os.getgrouplist(user, gid)}
+    for name in ("video", "render"):
+        if name not in current and _group_exists(name):
+            run(["usermod", "-aG", name, user], check=False)
 
 
 
@@ -626,11 +666,27 @@ def cmd_diagnose(a):
         pass
     cordial_ids = (cordial_launch.APP_ID, *cordial_launch.LEGACY_APP_IDS)
     cordial_installed = any(installed(app_id) for app_id in cordial_ids)
+    nodes = glob.glob("/dev/dri/renderD*")
+    drivers = [_node_driver(n) for n in nodes]
+    mixed_gpus = "nvidia" in drivers and any(d != "nvidia" for d in drivers)
+    gpu_groups_ok = True
+    if nodes or glob.glob("/dev/dri/card*"):
+        try:
+            gid = getattr(pw, "pw_gid", None)
+            if gid is None:
+                gid = e.get("gid", pw.pw_uid)
+            groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(pw.pw_name or e["username"], gid)}
+        except OSError:
+            groups = set()
+        gpu_groups_ok = not any(_group_exists(name) and name not in groups
+                                for name in ("video", "render"))
     facts = {
         "client": cordial_profiles.client_mode(home),
         "running": running,
         "profile": profile,
         "graphics": graphics,
+        "mixed_gpus": mixed_gpus,
+        "gpu_groups_ok": gpu_groups_ok,
         "cordial_installed": cordial_installed,
         "revo_installed": revo_installed,
         "sober_installed": installed("org.vinegarhq.Sober"),
@@ -661,6 +717,24 @@ def cmd_rename(a):
         entry["name"] = name
         reg.save(entries)
     return {"name": name}
+
+
+def cmd_set_geometry(a):
+    reg = Registry(STATE_DIR)
+    e, _pw = managed(reg, a.user)
+    if e.get("owner") not in (None, caller_uid()):
+        raise HelperError("that session belongs to another user")
+    geometry = V.geometry(a.geometry)
+    if has_xvnc(e["uid"]) or probe(sock_path(e["username"])):
+        raise HelperError("stop this session before changing its resolution")
+    with reg.locked():
+        entries = reg.load()
+        entry = next((x for x in entries if x["username"] == e["username"]), None)
+        if entry is None:
+            raise HelperError("session no longer exists")
+        entry["geometry"] = geometry
+        reg.save(entries)
+    return {"geometry": geometry}
 
 
 def cmd_set_desktop(a):
@@ -757,9 +831,7 @@ def cmd_start(a):
         raise HelperError("missing programs: " + ", ".join(missing))
     _stop(e, pw)
     _expose_owner_flatpaks(pw, e.get("owner"))
-    if needs_render_group() and _group_exists("render") and "render" not in [
-            grp.getgrgid(g).gr_name for g in os.getgrouplist(user, gid)]:
-        run(["usermod", "-aG", "render", user])
+    _ensure_gpu_groups(user, gid)
     caller = caller_uid()
     os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
     os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
@@ -768,6 +840,17 @@ def cmd_start(a):
     os.chown(udir, uid, gid)
     os.chmod(udir, 0o700)
     run(["setfacl", "-m", f"u:{caller}:x", udir])
+    marker = os.path.join(udir, "revo-f1")
+    try:
+        if getattr(a, "revo_f1", False):
+            with open(marker, "w") as stream:
+                stream.write("1\n")
+            os.chown(marker, uid, gid)
+            os.chmod(marker, 0o600)
+        else:
+            os.unlink(marker)
+    except OSError:
+        pass
     launcher = os.path.join(RUN_DIR, "launcher.sh")
     shutil.copyfile(LAUNCHER_SRC, launcher)
     os.chmod(launcher, 0o755)
@@ -777,6 +860,9 @@ def cmd_start(a):
     sober_window = os.path.join(RUN_DIR, "sober-window.py")
     shutil.copyfile(SOBER_WINDOW_SRC, sober_window)
     os.chmod(sober_window, 0o644)
+    notify_block = os.path.join(RUN_DIR, "notification-blocker.py")
+    shutil.copyfile(NOTIFY_BLOCK_SRC, notify_block)
+    os.chmod(notify_block, 0o644)
     cordial_shortcut = os.path.join(RUN_DIR, "cordial-shortcut.py")
     shutil.copyfile(CORDIAL_SHORTCUT_SRC, cordial_shortcut)
     os.chmod(cordial_shortcut, 0o644)
@@ -796,10 +882,15 @@ def cmd_start(a):
     # what it is doing. Created as the session user, readable by the owner.
     _log_file(os.path.join(_logdir(user), "revo.log"), pw.pw_uid, pw.pw_gid)
     _log_file(os.path.join(_logdir(user), "revo.log.1"), pw.pw_uid, pw.pw_gid)
+    _log_file(os.path.join(_logdir(user), "cordial.log"), pw.pw_uid, pw.pw_gid)
+    _log_file(os.path.join(_logdir(user), "cordial.log.1"), pw.pw_uid, pw.pw_gid)
     env = {"RERDP_DISPLAY": f":{e['display']}", "RERDP_SOCK": sock, "RERDP_NAME": e["name"],
            "RERDP_GEOMETRY": e["geometry"], "RERDP_DESKTOP": e["desktop"],
            "RERDP_SOBER_WINDOW": sober_window, "RERDP_CORDIAL_SHORTCUT": cordial_shortcut,
-           "RERDP_CORDIAL_LAUNCH": cordial_launch}
+           "RERDP_CORDIAL_LAUNCH": cordial_launch, "RERDP_NOTIFY_BLOCK": notify_block,
+           "RERDP_BIN": paths.BIN}
+    if getattr(a, "block_notifications", False):
+        env["RERDP_BLOCK_NOTIFICATIONS"] = "1"
     # A session account has no audio device, and Sober aborts (OpenSL ES: "status !=
     # SL_RESULT_SUCCESS") when SDL cannot open one. Dummy always succeeds, silently.
     env["SDL_AUDIODRIVER"] = env["SDL_AUDIO_DRIVER"] = "dummy"
@@ -852,7 +943,7 @@ def cmd_start(a):
         if not rfb_ready:
             reason = "Xvnc did not pass its local VNC readiness check"
         else:
-            expected = sorted({"mate": {"mate-session", "marco"}, "xfce": {"xfce4-session", "xfwm4"}}[e["desktop"]])
+            expected = sorted(DESKTOP_PROCESSES[e["desktop"]])
             running = ", ".join(user_process_names(uid)) or "none"
             reason = (f"desktop did not become ready within {DESKTOP_READY_TIMEOUT}s; "
                       f"expected {', '.join(expected)}; running processes: {running}")
@@ -1084,7 +1175,7 @@ def cmd_profile(a):
                 run(["runuser", "-u", pw.pw_name, "--", "env", f"HOME={pw.pw_dir}",
                      f"XDG_RUNTIME_DIR={runtime}",
                      f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-                     "/usr/bin/rerdp", "cordial-shims"], check=False)
+                     paths.BIN, "cordial-shims"], check=False)
             if shutil.which("update-desktop-database"):
                 run(["runuser", "-u", pw.pw_name, "--", "env", f"HOME={pw.pw_dir}",
                      "update-desktop-database", os.path.join(pw.pw_dir, ".local/share/applications")],
@@ -1131,6 +1222,8 @@ def main(argv=None, role=None):
         sp.add_argument("--user", required=True)
         if v == "start":
             sp.add_argument("--gpu", default="auto", help="auto (default), off (software), or /dev/dri/renderDnnn")
+            sp.add_argument("--block-notifications", action="store_true")
+            sp.add_argument("--revo-f1", action="store_true", help="press F1 once when Revo next loads")
         sp.add_argument("--game-gpu", default="auto", help="auto (default) or /dev/dri/renderDnnn for games")
     dg = sub.add_parser("diagnose", allow_abbrev=False)
     dg.add_argument("--user", required=True)
@@ -1140,6 +1233,9 @@ def main(argv=None, role=None):
     sd = sub.add_parser("set-desktop", allow_abbrev=False)
     sd.add_argument("--user", required=True)
     sd.add_argument("--desktop", choices=tuple(DESKTOP_CMD), required=True)
+    sg = sub.add_parser("set-geometry", allow_abbrev=False)
+    sg.add_argument("--user", required=True)
+    sg.add_argument("--geometry", required=True)
     sc = sub.add_parser("set-camera", allow_abbrev=False)
     sc.add_argument("--mode", choices=("patched", "official"), required=True)
     sub.add_parser("logs", allow_abbrev=False)
@@ -1171,7 +1267,7 @@ def main(argv=None, role=None):
             raise HelperError(f"'{a.verb}' is not available through this entry point")
         os.umask(0o022)
         res = {"create": cmd_create, "start": cmd_start, "stop": cmd_stop, "set-desktop": cmd_set_desktop,
-               "rename": cmd_rename, "diagnose": cmd_diagnose,
+               "set-geometry": cmd_set_geometry, "rename": cmd_rename, "diagnose": cmd_diagnose,
                "viewer-log": cmd_viewer_log, "delete": cmd_delete,
                "set-camera": cmd_set_camera, "logs": cmd_logs, "profile": cmd_profile,
                "list": cmd_list, "update": cmd_update, "rollback": cmd_rollback, "autostart": cmd_autostart}[a.verb](a)

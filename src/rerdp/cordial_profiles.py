@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+from . import paths
 import pwd
 import re
 import secrets
@@ -265,6 +266,8 @@ Hidden=true
                                                 "Name=Revolution Macro\nNoDisplay=true\nHidden=true\n")
     except Exception:
         pass
+    if paths.BIN != "/usr/bin/rerdp":
+        entries = {name: body.replace("/usr/bin/rerdp", paths.BIN) for name, body in entries.items()}
     for parts in ((".local", "share", "applications"), ("Desktop",)):
         dfd = _open_session_dir(home, parts, uid, gid, create=True)
         try:

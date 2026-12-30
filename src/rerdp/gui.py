@@ -11,9 +11,9 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Graphene", "1.0")
-from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
 
-from . import __release_name__, __version__, __display_version__, client, settings, webhook, portals, changelog, recovery, camera, cordial_profiles, requirements, preview, updates, diagnose, report, log_alias
+from . import __release_name__, __version__, __display_version__, client, settings, webhook, portals, changelog, recovery, camera, cordial_profiles, requirements, preview, updates, diagnose, report, log_alias, tray, paths
 from . import validate as V
 
 APP_ID = "org.rerdp.ReRdp"
@@ -26,6 +26,7 @@ CSS = b"""
 .stat-key { font-size: 0.76em; opacity: 0.52; letter-spacing: 0.4px; }
 .stat-value { font-size: 0.92em; font-weight: 600; }
 .session-card { border-radius: 14px; padding: 14px; }
+.session-card.drop-target { border-color: #6ea8ff; box-shadow: 0 0 0 2px #6ea8ff55; }
 .preview-shell { border-radius: 10px; padding: 0; }
 .status-running { color: #5fd39a; }
 .status-stopped { color: #8a8f98; }
@@ -258,10 +259,12 @@ class CreateDialog:
             title="New account",
             description="A separate Linux account with its own desktop, home folder and apps.")
         self.name = Adw.EntryRow(title="Session name")
-        self.user = Adw.EntryRow(title="Username (empty = generate)")
+        self.user = Adw.EntryRow(title="Username (lowercase, empty = generate)")
+        self.user.connect("notify::text", self.on_username_changed)
         self.pw = Adw.PasswordEntryRow(title="Password" + ("" if short else " (8+ characters)"))
         self.pw2 = Adw.PasswordEntryRow(title="Repeat password")
-        self.desk = Adw.ComboRow(title="Desktop", model=Gtk.StringList.new(["MATE", "Xfce (lighter)"]))
+        self.desk = Adw.ComboRow(title="Desktop", model=Gtk.StringList.new(
+            ["MATE (recommended)", "Xfce (light)", "Cinnamon (for non-advanced Linux users)", "LXQt (very very light)"]))
         for row in (self.name, self.user, self.pw, self.pw2, self.desk):
             box.add(row)
         page.add(box)
@@ -274,7 +277,23 @@ class CreateDialog:
         self.err_group = errors
 
     def present(self):
-        self.d.present(self.win)
+        self.picker.form = self
+        self.d.connect("closed", lambda *_: setattr(self.picker, "form", None))
+        self.d.present(self.parent)
+
+    def on_username_changed(self, row, _pspec=None):
+        text = row.get_text()
+        lower = text.lower()
+        if lower != text:
+            try:
+                position = row.get_position()
+            except Exception:
+                position = len(lower)
+            row.set_text(lower)
+            try:
+                row.set_position(min(position, len(lower)))
+            except Exception:
+                pass
 
     def submit(self, *_):
         try:
@@ -289,7 +308,7 @@ class CreateDialog:
             self.err_group.set_visible(True)
             self.err.set_label(str(e))
             return
-        desktop = ["mate", "xfce"][self.desk.get_selected()]
+        desktop = list(V.DESKTOPS)[self.desk.get_selected()]
         self.err.set_label("")
         self.go.set_sensitive(False)
         self.go.set_label("Creating…")
@@ -329,8 +348,9 @@ class CreateDialog:
 
 
 class CordialProfileForm:
-    def __init__(self, win, picker, name="", username="", edit=False):
+    def __init__(self, win, picker, name="", username="", edit=False, parent=None):
         self.win, self.picker = win, picker
+        self.parent = parent or win
         self.edit = edit
         self.d = Adw.Dialog(title="Roblox username" if edit else "New Cordial profile",
                             content_width=420)
@@ -405,14 +425,22 @@ class CordialProfilePicker:
             title="Cordial profiles",
             description="The profile chosen here is used by ReRDP Cordial and by Revo in this session.")
         self.rows = {}
+        self.form = None
         self.group = group
         page.add(group)
         actions = Adw.PreferencesGroup()
         new = Gtk.Button(label="New profile…", halign=Gtk.Align.START)
-        new.connect("clicked", lambda *_: CordialProfileForm(self.win, self).present())
+        new.connect("clicked", lambda *_: self.open_form())
         actions.add(new)
         page.add(actions)
         self.refresh()
+
+    def open_form(self, profile=None):
+        CordialProfileForm(
+            self.win, self,
+            name=profile["name"] if profile else "",
+            username=profile["username"] if profile else "",
+            edit=bool(profile), parent=self.d).present()
 
     def present(self):
         self.d.present(self.win)
@@ -449,8 +477,7 @@ class CordialProfilePicker:
             row.add_suffix(use)
             edit = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text="Edit Roblox username",
                               valign=Gtk.Align.CENTER)
-            edit.connect("clicked", lambda _b, p=profile: CordialProfileForm(
-                self.win, self, name=p["name"], username=p["username"], edit=True).present())
+            edit.connect("clicked", lambda _b, p=profile: self.open_form(p))
             row.add_suffix(edit)
             remove = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete profile",
                                 valign=Gtk.Align.CENTER)
@@ -571,7 +598,7 @@ class SessionSettings:
         header.pack_start(check_header)
         info = Adw.PreferencesGroup(title="Session")
         for title, value in (("Account", s["username"]), ("Desktop", s["desktop"].upper()),
-                             ("Screen size (on start)", "1366x768")):
+                             ("Screen size (on start)", s.get("geometry", "1366x768"))):
             info.add(Adw.ActionRow(title=title, subtitle=value))
         problem_row = Adw.ActionRow(title="Something not working?",
                                     subtitle="Check this session for known problems and fixes")
@@ -590,12 +617,29 @@ class SessionSettings:
         pages["Info"].add(info)
         desktop_group = Adw.PreferencesGroup(
             title="Desktop", description="Change the desktop used the next time this session starts.")
-        self.desktop_row = Adw.ComboRow(title="Desktop", model=Gtk.StringList.new(["MATE", "Xfce (lighter)"]))
-        self.desktop_row.set_selected(["mate", "xfce"].index(s["desktop"]))
+        self.desktop_row = Adw.ComboRow(title="Desktop", model=Gtk.StringList.new(
+            ["MATE (recommended)", "Xfce (light)", "Cinnamon (for non-advanced Linux users)", "LXQt (very very light)"]))
+        self.desktop_row.set_selected(list(V.DESKTOPS).index(s["desktop"]))
         self.desktop_row.set_sensitive(not s["running"])
         self.desktop_row.connect("notify::selected", self.on_desktop)
         desktop_group.add(self.desktop_row)
         pages["Display"].add(desktop_group)
+        resolution_group = Adw.PreferencesGroup(
+            title="Resolution", description="Lower 16:9 resolutions can improve FPS and consistency in Revo. "
+                                            "Applies from the next session start.")
+        self._geometry_modes = ["1280x720", "1366x768", "1600x900", "1920x1080"]
+        current_geometry = s.get("geometry", "1366x768")
+        if current_geometry not in self._geometry_modes:
+            self._geometry_modes.append(current_geometry)
+        self.geometry_row = Adw.ComboRow(
+            title="Desktop resolution",
+            model=Gtk.StringList.new([g + " (16:9)" for g in self._geometry_modes]))
+        self.geometry_row.set_selected(self._geometry_modes.index(current_geometry))
+        self.geometry_row.set_sensitive(not s["running"])
+        self.geometry_row.connect("notify::selected", self.on_geometry)
+        self.geometry_row.add_suffix(hint("Lower resolution can help Revo FPS. Stop the session before changing it."))
+        resolution_group.add(self.geometry_row)
+        pages["Display"].add(resolution_group)
         opts = Adw.PreferencesGroup(title="Window")
         self.clip = Adw.SwitchRow(title="Share clipboard with this window",
                                   subtitle="Off keeps copy and paste inside the session. "
@@ -656,6 +700,13 @@ class SessionSettings:
         self.fps_row.add_suffix(hint("Cordial's Roblox frame rate cap for this session. Pick Custom for any value from 1 to 1000."))
         cordial.add(self.fps_row)
         cordial.add(self.fps_spin)
+        self.fps_warning = Adw.ActionRow(
+            title="Low FPS warning",
+            subtitle="Below 20 FPS can make Roblox physics and movement less stable. Only use this if you know why you need it.")
+        self.fps_warning.add_prefix(Gtk.Image.new_from_icon_name("dialog-warning-symbolic"))
+        self.fps_warning.set_visible(False)
+        cordial.add(self.fps_warning)
+        self.update_fps_warning()
         cordial.add(Adw.ActionRow(
             title="Launchers",
             subtitle="ReRDP Cordial, ReRDP Cordial Login (Wayland) and ReRDP Revolution Macro "
@@ -701,17 +752,7 @@ class SessionSettings:
         self.gpu_row.connect("notify::selected", lambda r, _p: client.set_gpu_mode(s["username"], modes[r.get_selected()]))
         self.gpu_row.add_suffix(hint("Automatic lets the session choose. A specific GPU pins that session's desktop and GL apps to it."))
         gfx.add(self.gpu_row)
-        game_modes = ["auto"]
-        game_labels = ["Automatic"]
-        rec = client.recommended_gpu()
-        if rec:
-            rec_label = next((lab for path, lab in self.nodes if path == rec), rec)
-            game_modes.append(rec)
-            game_labels.append("Recommended (" + ("NVIDIA" if "(nvidia)" in rec_label else
-                                                   "AMD" if "amd" in rec_label or "radeon" in rec_label else
-                                                   "this computer") + ")")
-        game_modes += [path for path, _label in self.nodes]
-        game_labels += [label for _path, label in self.nodes]
+        game_modes, game_labels = client.game_gpu_choices(self.nodes)
         self.game_row = Adw.ComboRow(
             title="Games use",
             subtitle="Which GPU Vulkan games use (e.g. Sober). OpenGL apps stay on the session GPU. "
@@ -787,10 +828,31 @@ class SessionSettings:
             return
         self.win.toast_msg(f"Cordial rendering set to {mode}. Applies from the next launch.")
 
+    def update_fps_warning(self):
+        custom = self.fps_row.get_selected() == len(cordial_profiles.FPS_MODES)
+        self.fps_warning.set_visible(bool(custom and self.fps_spin.get_value() < 20))
+
+    def on_geometry(self, row, _p):
+        geometry = self._geometry_modes[row.get_selected()]
+        if geometry == self.s.get("geometry", "1366x768"):
+            return
+        row.set_sensitive(False)
+
+        def done(_res, err):
+            row.set_sensitive(not self.s["running"])
+            if err:
+                row.set_selected(self._geometry_modes.index(self.s.get("geometry", "1366x768")))
+                alert(self.d, "Could not change resolution", str(err))
+                return
+            self.s["geometry"] = geometry
+            self.win.toast_msg(f"Resolution set to {geometry} for the next start.")
+        run_async(lambda: client.set_geometry(self.s["username"], geometry), done)
+
     def on_fps(self, row, modes):
         index = row.get_selected()
         custom = index == len(modes)
         self.fps_spin.set_sensitive(custom)
+        self.update_fps_warning()
         mode = str(int(self.fps_spin.get_value())) if custom else modes[index]
         try:
             client.cordial_fps(self.s["username"], mode)
@@ -804,6 +866,7 @@ class SessionSettings:
         if self.fps_row.get_selected() != len(cordial_profiles.FPS_MODES):
             return
         mode = str(int(row.get_value()))
+        self.update_fps_warning()
         try:
             client.cordial_fps(self.s["username"], mode)
         except Exception as e:
@@ -817,7 +880,7 @@ class SessionSettings:
         settings.save(st)
 
     def on_desktop(self, row, _p):
-        desktop = ("mate", "xfce")[row.get_selected()]
+        desktop = tuple(V.DESKTOPS)[row.get_selected()]
         if desktop == self.s["desktop"]:
             return
         row.set_sensitive(False)
@@ -825,7 +888,7 @@ class SessionSettings:
         def done(_res, err):
             row.set_sensitive(not self.s["running"])
             if err:
-                row.set_selected(("mate", "xfce").index(self.s["desktop"]))
+                row.set_selected(tuple(V.DESKTOPS).index(self.s["desktop"]))
                 alert(self.d, "Could not change desktop", str(err))
                 return
             self.s["desktop"] = desktop
@@ -893,7 +956,7 @@ class WebhookSettings:
         page.add(endpoint)
         reports = Adw.PreferencesGroup(title="Notifications")
         self.usage = Adw.SwitchRow(title="Usage Report",
-                                   subtitle="Session CPU, private RAM and uptime; system RAM and available CPU temperature.")
+                                   subtitle="Session CPU, private RAM and uptime; system RAM, GPU, VRAM and available CPU temperature.")
         self.usage.set_active(cfg["usage_enabled"])
         self.errors = Adw.SwitchRow(title="Error notifications",
                                     subtitle="Operation failures, unexpected stops and repeatedly unresponsive VNC servers.")
@@ -1065,6 +1128,13 @@ class SettingsDialog:
                      "Recovery notices are sent when webhooks are enabled.")
         self.auto_restart.set_active(settings.load()["auto_restart"])
         self.auto_restart.connect("notify::active", self.on_auto_restart)
+        self.revo_f1 = Adw.SwitchRow(
+            title="Start Revo macro after auto-restart",
+            subtitle="Presses F1 when Revo loads after ReRDP auto-restarts a crashed session. "
+                     "Normal session starts do not press F1.")
+        self.revo_f1.set_active(settings.load()["revo_f1_after_restart"])
+        self.revo_f1.connect("notify::active", self.on_revo_f1)
+        recovery_box.add(self.revo_f1)
         self.auto_restart.add_suffix(hint("Restarts a session that exits on its own, up to three times in ten minutes."))
         recovery_box.add(self.auto_restart)
         pages["Startup & recovery"].add(recovery_box)
@@ -1127,7 +1197,7 @@ class SettingsDialog:
         logs = Adw.PreferencesGroup(title="Troubleshooting")
         self.logs = Adw.SwitchRow(
             title="Save logs",
-            subtitle=f"On by default. ReRDP saves session, viewer, and startup app diagnostics in {client.LOG_DIR}. "
+            subtitle=f"On by default and always active while Send anonymous diagnostics is on. Logs are saved in {client.LOG_DIR}. "
                      "Stop and relaunch after enabling: session.log is created at launch and viewer.log is appended.")
         self.logs.set_active(settings.load()["save_logs"])
         self.logs.connect("notify::active", self.on_logs)
@@ -1143,14 +1213,17 @@ class SettingsDialog:
         copy_logs.connect("clicked", self.on_copy_logs)
         logrow.add_suffix(copy_logs)
         logs.add(logrow)
-        alias_row = Adw.ActionRow(
+        self.alias_row = Adw.ActionRow(
             title="Your log name",
             subtitle=f"{log_alias.current()} · fixed for this computer")
-        alias_row.set_subtitle_selectable(True)
+        self.alias_row.set_subtitle_selectable(True)
         alias_copy = Gtk.Button(label="Copy", valign=Gtk.Align.CENTER)
         alias_copy.connect("clicked", self.on_copy_alias)
-        alias_row.add_suffix(alias_copy)
-        logs.add(alias_row)
+        self.alias_row.add_suffix(alias_copy)
+        alias_change = Gtk.Button(label="Change...", valign=Gtk.Align.CENTER)
+        alias_change.connect("clicked", self.on_change_alias)
+        self.alias_row.add_suffix(alias_change)
+        logs.add(self.alias_row)
         self.anon = Adw.SwitchRow(
             title="Send anonymous diagnostics",
             subtitle="Off until you allow it on first launch. Every 10 minutes and on an error, each running "
@@ -1161,6 +1234,29 @@ class SettingsDialog:
         self.anon.connect("notify::active", self.on_anonymous)
         logs.add(self.anon)
         pages["Other"].add(logs)
+        behavior = Adw.PreferencesGroup(title="Windows and sessions")
+        self.keep_tray = Adw.SwitchRow(
+            title="Close to tray",
+            subtitle="Closing the window keeps ReRDP running in the background. Launch ReRDP again from your apps menu "
+                     "to reopen it. On GNOME without a tray extension there is no tray icon.")
+        self.keep_tray.set_active(settings.load().get("close_to_tray", False))
+        self.keep_tray.connect("notify::active", lambda r, _p: self.save_setting("close_to_tray", r.get_active()))
+        behavior.add(self.keep_tray)
+        self.welcome_switch = Adw.SwitchRow(
+            title="Show welcome screen",
+            subtitle="Off skips the Getting started guide on launch. The changelog still shows after updates. "
+                     "The licence and diagnostics prompt still appear on a fresh install.")
+        self.welcome_switch.set_active(settings.load().get("show_welcome", True))
+        self.welcome_switch.connect("notify::active", lambda r, _p: self.save_setting("show_welcome", r.get_active()))
+        behavior.add(self.welcome_switch)
+        self.block_notify = Adw.SwitchRow(
+            title="Block desktop notifications in sessions",
+            subtitle="Suppresses desktop popups such as update notifications inside each session. "
+                     "Applies from the next session start.")
+        self.block_notify.set_active(settings.load().get("block_notifications", False))
+        self.block_notify.connect("notify::active", lambda r, _p: self.save_setting("block_notifications", r.get_active()))
+        behavior.add(self.block_notify)
+        pages["Other"].add(behavior)
 
         self.contact_files = []
         contact = Adw.PreferencesGroup(
@@ -1169,6 +1265,7 @@ class SettingsDialog:
         self.contact_type = Adw.ComboRow(
             title="What it is about",
             model=Gtk.StringList.new(["Bug report", "Update idea", "Other"]))
+        self.contact_type.connect("notify::selected", lambda *_: self.on_contact_type())
         contact.add(self.contact_type)
         self.contact_discord = Adw.EntryRow(title="Your Discord username")
         contact.add(self.contact_discord)
@@ -1191,6 +1288,7 @@ class SettingsDialog:
             subtitle="Attach the most recent session log bundle. User names, paths, emails and tokens are removed.")
         self.contact_logs.set_active(False)
         contact.add(self.contact_logs)
+        self.on_contact_type()
         attach_row = Adw.ActionRow(
             title="Add files",
             subtitle="Images or text only: PNG, JPG, WebP, GIF, TXT, LOG, JSON. Max 3 files, 2 MB each.")
@@ -1271,17 +1369,7 @@ class SettingsDialog:
         pages["Drivers & graphics"].add(note)
         game_box = Adw.PreferencesGroup(title="Games")
         nodes = client.render_nodes()
-        game_modes = ["auto"]
-        game_labels = ["Automatic"]
-        rec = client.recommended_gpu()
-        if rec:
-            rec_label = next((lab for path, lab in nodes if path == rec), rec)
-            game_modes.append(rec)
-            game_labels.append("Recommended (" + ("NVIDIA" if "(nvidia)" in rec_label else
-                                                   "AMD" if "amd" in rec_label or "radeon" in rec_label else
-                                                   "this computer") + ")")
-        game_modes += [path for path, _label in nodes]
-        game_labels += [label for _path, label in nodes]
+        game_modes, game_labels = client.game_gpu_choices(nodes)
         self.default_game = Adw.ComboRow(
             title="Default game GPU",
             subtitle="Vulkan games use this GPU. Applies to new sessions. Recommended is picked for this computer.",
@@ -1315,9 +1403,12 @@ class SettingsDialog:
         self.default_render.add_suffix(hint("Software avoids the AMD startup crash but is slower. Auto retries only after a crash."))
         render_box.add(self.default_render)
         pages["Drivers & graphics"].add(render_box)
+        managed = paths.package_managed()
         up = Adw.PreferencesGroup(
-            title="Updates", description="Sessions, accounts and settings are kept. "
-                                          "Running sessions are not interrupted.")
+            title="Updates",
+            description=("ReRDP was installed by your package manager. Update it with your system package manager."
+                         if managed else "Sessions, accounts and settings are kept. "
+                                         "Running sessions are not interrupted."))
         check_row = Adw.ActionRow(
             title="Check for a newer release",
             subtitle=f"Looks at github.com/{updates.REPO} and opens the release page when one is newer")
@@ -1327,18 +1418,19 @@ class SettingsDialog:
         check_row.add_suffix(hint("ReRDP also checks once when it starts and only speaks up when a "
                                   "newer release exists."))
         up.add(check_row)
-        row = Adw.ActionRow(title="Update from a file",
-                            subtitle="Choose a ReRDP release archive (.tar.xz or .tar.gz)")
-        choose = Gtk.Button(label="Choose file…", valign=Gtk.Align.CENTER)
-        choose.connect("clicked", self.on_choose)
-        row.add_suffix(choose)
-        up.add(row)
-        if os.path.exists("/usr/lib/rerdp/previous"):
-            rollback_row = Adw.ActionRow(title="Go back to the previous version")
-            rollback = Gtk.Button(label="Roll back", valign=Gtk.Align.CENTER)
-            rollback.connect("clicked", self.on_rollback)
-            rollback_row.add_suffix(rollback)
-            up.add(rollback_row)
+        if not managed:
+            row = Adw.ActionRow(title="Update from a file",
+                                subtitle="Choose a ReRDP release archive (.tar.xz or .tar.gz)")
+            choose = Gtk.Button(label="Choose file…", valign=Gtk.Align.CENTER)
+            choose.connect("clicked", self.on_choose)
+            row.add_suffix(choose)
+            up.add(row)
+            if os.path.exists(os.path.join(paths.LIB, "previous")):
+                rollback_row = Adw.ActionRow(title="Go back to the previous version")
+                rollback = Gtk.Button(label="Roll back", valign=Gtk.Align.CENTER)
+                rollback.connect("clicked", self.on_rollback)
+                rollback_row.add_suffix(rollback)
+                up.add(rollback_row)
         pages["Other"].add(up)
         about = Adw.PreferencesGroup(title="About")
         about.add(Adw.ActionRow(title=f"ReRDP {__display_version__}",
@@ -1412,12 +1504,75 @@ class SettingsDialog:
         settings.save(st)
         if row.get_active():
             run_async(webhook.ensure_monitor, lambda *_: None)
+        else:
+            report.clear_pending()
 
     def on_copy_alias(self, *_):
         display = Gdk.Display.get_default()
         if display:
             display.get_clipboard().set(log_alias.current())
             self.win.toast_msg("Log name copied.")
+
+    def save_setting(self, key, value):
+        state = settings.load()
+        state[key] = value
+        settings.save(state)
+        if key == "close_to_tray" and value and self.win:
+            app = self.win.get_application()
+            if app:
+                app.ensure_tray()
+
+    def on_change_alias(self, *_):
+        dialog, header, page = form_dialog("Change log name", width=520)
+        close = Gtk.Button(label="Cancel")
+        close.connect("clicked", lambda *_: dialog.close())
+        header.pack_start(close)
+        submit = Gtk.Button(label="Change name")
+        submit.add_css_class("suggested-action")
+        header.pack_end(submit)
+        group = Adw.PreferencesGroup(
+            title="Choose a new log name",
+            description="The name is checked automatically and stored on the ReRDP server. "
+                        "New name: 4 to 64 letters, letters only. You can change it once every 15 minutes.")
+        name = Adw.EntryRow(title="New log name")
+        group.add(name)
+        page.add(group)
+        error = Gtk.Label(wrap=True, xalign=0, margin_start=18, margin_end=18)
+        error.add_css_class("error-text")
+        err_group = Adw.PreferencesGroup()
+        err_group.set_visible(False)
+        err_group.add(error)
+        page.add(err_group)
+
+        def done(result, err):
+            if err:
+                submit.set_sensitive(True)
+                error.set_label(str(err))
+                err_group.set_visible(True)
+                return
+            self.alias_row.set_subtitle(f"{result} · fixed for this computer")
+            self.win.toast_msg(f"Log name changed to {result}.")
+            dialog.close()
+
+        def run(*_):
+            try:
+                new_name = name.get_text().strip()
+                if not re.fullmatch(r"[A-Za-z]{4,64}", new_name):
+                    raise ValueError("new log name must be 4 to 64 letters only")
+            except ValueError as exc:
+                error.set_label(str(exc))
+                err_group.set_visible(True)
+                return
+            submit.set_sensitive(False)
+            run_async(lambda: report.rename_alias(new_name), done)
+        submit.connect("clicked", run)
+        dialog.present(self.win)
+
+    def on_contact_type(self):
+        bug = self.contact_type.get_selected() == 0
+        if bug:
+            self.contact_logs.set_active(True)
+        self.contact_logs.set_sensitive(not bug)
 
     def on_contact_anon(self, row, _p):
         anonymous = row.get_active()
@@ -1503,7 +1658,7 @@ class SettingsDialog:
             return
         subject = (detail.splitlines()[0].strip()[:80] if detail else "") or ("Bug report" if kind == "bug" else "Update idea" if kind == "idea" else "Other")
         include_alias = self.contact_alias.get_active()
-        include_logs = self.contact_logs.get_active()
+        include_logs = self.contact_logs.get_active() or kind == "bug"
         files = list(self.contact_files)
         self.contact_status.set_label("Sending...")
 
@@ -1563,6 +1718,11 @@ class SettingsDialog:
     def on_auto_restart(self, row, _p):
         st = settings.load()
         st["auto_restart"] = row.get_active()
+        settings.save(st)
+
+    def on_revo_f1(self, row, _p):
+        st = settings.load()
+        st["revo_f1_after_restart"] = row.get_active()
         settings.save(st)
 
     def on_theme_category(self, row, _pspec):
@@ -1692,9 +1852,12 @@ class SettingsDialog:
 
 
 def restart():
-    exe = "/usr/bin/rerdp" if os.path.exists("/usr/bin/rerdp") else None
+    exe = paths.BIN if os.path.exists(paths.BIN) else None
     subprocess.Popen([exe] if exe else [sys.executable, "-m", "rerdp"], start_new_session=True)
-    Gio.Application.get_default().quit()
+    app = Gio.Application.get_default()
+    if getattr(app, "win", None):
+        app.win._allow_quit = True
+    app.quit()
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -1718,13 +1881,17 @@ class MainWindow(Adw.ApplicationWindow):
         self._previews_hidden = False
         self._preview_generation = 0
         self._closed = False
+        self._allow_quit = False
         self._sessions = {}
+        self._order = []
+        self._dragging_user = None
         self.dialog = None
+        self._base_title = "ReRDP Demo" if os.environ.get("RERDP_DEMO") == "1" else "ReRDP"
 
         view = Adw.ToolbarView()
         header = Adw.HeaderBar()
         header.set_title_widget(Adw.WindowTitle(
-            title="ReRDP Demo" if os.environ.get("RERDP_DEMO") == "1" else "ReRDP",
+            title=self._base_title,
             subtitle=__display_version__))
         add = Gtk.Button(label="New session")
         add.set_tooltip_text("Create session")
@@ -1740,6 +1907,7 @@ class MainWindow(Adw.ApplicationWindow):
         menu.append("Refresh", "app.refresh")
         menu.append("Settings", "app.settings")
         menu.append("Keyboard shortcuts", "app.shortcuts")
+        menu.append("Quit", "app.quit")
         menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu")
         header.pack_end(menu_button)
         view.add_top_bar(header)
@@ -1750,11 +1918,12 @@ class MainWindow(Adw.ApplicationWindow):
         titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
         page_title = Gtk.Label(label="Your sessions", xalign=0)
         page_title.add_css_class("page-title")
-        self.usage_label = Gtk.Label(label="All sessions · CPU, · RAM 0 MB", xalign=0)
+        self.usage_label = Gtk.Label(label="All sessions · CPU, · RAM 0 MB · GPU, · VRAM", xalign=0)
         self.usage_label.add_css_class("usage-line")
         self.usage_label.set_tooltip_text(
             "Combined usage for all managed session accounts. CPU is a short interval estimate; "
-            "RAM is the private memory of their processes; libraries shared between processes are not counted.")
+            "RAM is the private memory of their processes; libraries shared between processes are not counted; "
+            "GPU is the busiest GPU and VRAM is used out of total video memory.")
         titles.append(page_title)
         titles.append(self.usage_label)
         title_row.append(titles)
@@ -1855,10 +2024,21 @@ class MainWindow(Adw.ApplicationWindow):
             self.toasts.add_toast(Adw.Toast.new(text))
 
     def on_close(self, *_):
+        if settings.load().get("close_to_tray", False) and not self._allow_quit:
+            app = self.get_application()
+            if app and app.ensure_tray():
+                self.hide()
+                return True
+            alert(self, "Tray icon not available",
+                  "No StatusNotifier tray watcher was found. Install or enable an AppIndicator extension "
+                  "or turn off Close to tray. ReRDP will close normally this time.")
         self._closed = True
         self._preview_generation += 1
         for source in (self._refresh_source, self._preview_source, self._revo_source):
             GLib.source_remove(source)
+        app = self.get_application()
+        if app and getattr(app, "tray", None):
+            app.tray.close()
         return False
 
     def on_create(self, *_):
@@ -1872,8 +2052,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         def load_state():
             sessions = client.sessions()
-            usage, self._cpu_sample = client.calculate_session_usage(sessions, previous=self._cpu_sample)
-            return sessions, usage
+            gpu = client.gpu_usage()
+            usage, self._cpu_sample = client.calculate_session_usage(
+                sessions, previous=self._cpu_sample, gpu=gpu)
+            usage["gpu"] = gpu
+            fps = {s["username"]: diagnose.cordial_fps(s["username"])
+                   for s in sessions if s.get("running")}
+            return sessions, usage, fps
 
         def done(result, err):
             self._refreshing = False
@@ -1882,9 +2067,12 @@ class MainWindow(Adw.ApplicationWindow):
             if err or result is None:
                 self.toast_msg(f"Could not refresh sessions: {err}")
                 return
-            sessions, usage = result
+            sessions, usage, fps = result
+            sessions = self.ordered_sessions(sessions)
             self._sessions = {s["username"]: s for s in sessions}
-            running = any(s["running"] for s in sessions)
+            active = sum(1 for s in sessions if s.get("running"))
+            self.set_title(f"{self._base_title} - {active} active" if active else self._base_title)
+            running = active > 0
             app = self.get_application()
             if running and app:
                 app._had_sessions = True
@@ -1900,6 +2088,7 @@ class MainWindow(Adw.ApplicationWindow):
             for session in sessions:
                 session["runtime_seconds"] = usage["runtime_seconds"].get(session["username"])
                 session["stats"] = (usage.get("per_session") or {}).get(session["username"], {})
+                session["fps"] = fps.get(session["username"])
             recoveries = dict(self._recovery.update(
                 sessions, settings.load()["auto_restart"], time.monotonic(), self.busy))
             for session in sessions:
@@ -1928,7 +2117,8 @@ class MainWindow(Adw.ApplicationWindow):
                     card = self._cards.get(session["username"])
                     if card:
                         card.refresh()
-                        card.set_stats(session.get("stats"), session.get("runtime_seconds"))
+                        card.set_stats(session.get("stats"), session.get("runtime_seconds"),
+                                       session.get("fps"))
             self.refresh_previews()
         run_async(load_state, done)
 
@@ -1943,7 +2133,28 @@ class MainWindow(Adw.ApplicationWindow):
                 card.set_revo(diagnose.current(user))
         return True
 
+    def ordered_sessions(self, sessions):
+        order = settings.load().get("session_order") or []
+        rank = {name: index for index, name in enumerate(order)}
+        return sorted(sessions, key=lambda s: (rank.get(s["username"], len(order)), s["username"]))
+
+    def reorder_session(self, source, target):
+        if source == target:
+            return
+        order = [u for u in getattr(self, "_order", list(self._sessions)) if u in self._sessions]
+        if source not in order or target not in order:
+            return
+        order.remove(source)
+        order.insert(order.index(target), source)
+        state = settings.load()
+        state["session_order"] = order
+        settings.save(state)
+        self._order = order
+        self._dragging_user = None
+        self.rebuild([self._sessions[u] for u in order if u in self._sessions])
+
     def rebuild(self, sessions):
+        self._order = [s["username"] for s in sessions]
         self._previews = {}
         self._preview_buttons = {}
         self._idle_hints = {}
@@ -1953,11 +2164,13 @@ class MainWindow(Adw.ApplicationWindow):
             self.list.remove(child)
         for session in sessions:
             card = SessionCard(self, session)
-            card.set_stats(session.get("stats"), session.get("runtime_seconds"))
+            card.set_stats(session.get("stats"), session.get("runtime_seconds"),
+                           session.get("fps"))
             self._cards[session["username"]] = card
             self._previews[session["username"]] = (card.stack, card.picture)
             self._preview_buttons[session["username"]] = card.menu_button
             self._idle_hints[session["username"]] = card.hint
+            card.animate_in()
         self.reflow_cards(force=True)
         GLib.idle_add(self.reflow_cards, True)
         self.stack.set_visible_child_name("list" if sessions else "empty")
@@ -2136,7 +2349,7 @@ class MainWindow(Adw.ApplicationWindow):
             if not err:
                 run_async(webhook.ensure_monitor, lambda *_: None)
             self.refresh(force=True)
-        run_async(lambda: client.start(user), done)
+        run_async(lambda: client.start(user, auto_restarted=True), done)
 
     def _open_and_watch(self, session):
         user = session["username"]
@@ -2175,7 +2388,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._viewers.pop(user, None)
         intentional = user in self._hiding_viewers
         self._hiding_viewers.discard(user)
-        if settings.load()["save_logs"]:
+        if settings.logging_enabled():
             try:
                 details = (error or "(no viewer stderr output)").strip()
                 client.save_viewer_log(user, f"vncviewer exit code: {viewer.returncode}\n{details}")
@@ -2271,6 +2484,9 @@ class SessionCard(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.win, self.session = win, session
         self.user = session["username"]
+        self._drag_x = self._drag_y = 0
+        self._drag_active = False
+        self._anim = None
         self.add_css_class("session-card")
         self.set_size_request(300, -1)
         self.set_hexpand(False)
@@ -2291,7 +2507,9 @@ class SessionCard(Gtk.Box):
             gpu_text = client.card_gpu_label(session["username"])
         except Exception:
             gpu_text = "Auto"
-        self.meta = Gtk.Label(label=f"{session.get('desktop', 'mate').capitalize()} · {gpu_text}",
+        desktop_name = {"mate": "MATE", "xfce": "Xfce", "cinnamon": "Cinnamon", "lxqt": "LXQt"}.get(
+            session.get("desktop", "mate"), session.get("desktop", "mate"))
+        self.meta = Gtk.Label(label=f"{desktop_name} · {gpu_text}",
                               xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=30)
         self.meta.add_css_class("stat-key")
         self.meta.set_tooltip_text("Desktop and the GPU this session uses")
@@ -2334,11 +2552,23 @@ class SessionCard(Gtk.Box):
         context_click = Gtk.GestureClick(button=3)
         context_click.connect("released", lambda *_args: self.open_menu())
         self.add_controller(context_click)
-        self.set_tooltip_text("Click anywhere on the card for session actions")
+        self.set_tooltip_text("Click for session actions. Drag to reorder.")
+        drag_source = Gtk.DragSource.new()
+        drag_source.set_actions(Gdk.DragAction.MOVE)
+        drag_source.connect("prepare", self.on_drag_prepare)
+        drag_source.connect("drag-begin", self.on_drag_begin)
+        drag_source.connect("drag-end", self.on_drag_end)
+        self.add_controller(drag_source)
+        drop_target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop_target.connect("enter", self.on_drop_enter)
+        drop_target.connect("leave", self.on_drop_leave)
+        drop_target.connect("drop", self.on_drop)
+        self.add_controller(drop_target)
 
         stats = Gtk.Grid(column_spacing=14, row_spacing=8, margin_top=6, margin_end=6, hexpand=True)
         self.stats = {}
-        for row, key in enumerate(("Memory", "CPU", "Playtime", "Desktop")):
+        self.extra_stats = []
+        for row, key in enumerate(("Memory", "CPU", "FPS", "Playtime", "Desktop")):
             caption = Gtk.Label(label=key, xalign=0)
             caption.set_size_request(56, -1)
             caption.add_css_class("stat-key")
@@ -2348,8 +2578,25 @@ class SessionCard(Gtk.Box):
             stats.attach(caption, 0, row, 1, 1)
             stats.attach(value, 1, row, 1, 1)
             self.stats[key] = value
+        for row, key in enumerate(("GPU", "VRAM"), start=5):
+            caption = Gtk.Label(label=key, xalign=0)
+            caption.set_size_request(56, -1)
+            caption.add_css_class("stat-key")
+            value = Gtk.Label(label="-", xalign=0, hexpand=True)
+            value.set_size_request(100, -1)
+            value.add_css_class("stat-value")
+            caption.set_visible(False)
+            value.set_visible(False)
+            stats.attach(caption, 0, row, 1, 1)
+            stats.attach(value, 1, row, 1, 1)
+            self.stats[key] = value
+            self.extra_stats.extend((caption, value))
         self.stats["Desktop"].set_label(session["desktop"].upper())
         self.append(stats)
+        self.more = Gtk.Button(label="Show more", halign=Gtk.Align.START)
+        self.more.add_css_class("flat")
+        self.more.connect("clicked", self.on_more)
+        self.append(self.more)
 
         actions = Gtk.Box(spacing=6)
         self.power = Gtk.Button(sensitive=False)
@@ -2393,12 +2640,74 @@ class SessionCard(Gtk.Box):
         self.revo.set_label(text or " ")
         self.revo.set_tooltip_text(text or "What Revo is doing in this session right now")
 
-    def set_stats(self, stats, elapsed):
-        memory = (stats or {}).get("memory_bytes") or 0
+    def set_stats(self, stats, elapsed, fps=None):
+        stats = stats or {}
+        memory = stats.get("memory_bytes") or 0
         self.stats["Memory"].set_label(client.format_memory(memory) if memory else "-")
-        cpu = (stats or {}).get("cpu_percent")
+        cpu = stats.get("cpu_percent")
         self.stats["CPU"].set_label("-" if cpu is None else f"{cpu:.0f}%")
+        running = bool(self.win._sessions.get(self.user, self.session).get("running"))
+        self.stats["FPS"].set_label("-" if fps is None and not running else "sampling" if fps is None else str(int(fps)))
         self.stats["Playtime"].set_label("-" if elapsed is None else client.format_runtime(elapsed))
+        gpu = stats.get("gpu_percent")
+        self.stats["GPU"].set_label("-" if gpu is None else f"{gpu:.0f}%")
+        vram = stats.get("vram_bytes") or 0
+        self.stats["VRAM"].set_label(client.format_memory(vram) if vram else "-")
+
+    def on_more(self, *_):
+        show = not self.extra_stats[0].get_visible()
+        for widget in self.extra_stats:
+            widget.set_visible(show)
+        self.more.set_label("Show less" if show else "Show more")
+
+    def _spring_opacity(self, start, end):
+        try:
+            params = Adw.SpringParams.new(0.85, 1.0, 180.0)
+            self._anim = Adw.SpringAnimation.new(
+                self, start, end, params, Adw.PropertyAnimationTarget.new(self, "opacity"))
+            self._anim.play()
+        except Exception:
+            self.set_opacity(end)
+
+    def animate_in(self):
+        self.set_opacity(0.72)
+        self._spring_opacity(0.72, 1.0)
+
+    def on_drag_prepare(self, _source, x, y):
+        self._drag_x, self._drag_y = int(x), int(y)
+        self.win._dragging_user = self.user
+        return Gdk.ContentProvider.new_for_bytes(
+            "text/plain;charset=utf-8", GLib.Bytes.new(self.user.encode("utf-8")))
+
+    def on_drag_begin(self, source, _drag):
+        self._drag_active = True
+        try:
+            paintable = Gtk.WidgetPaintable.new(self)
+            source.set_icon(paintable, max(0, self._drag_x), max(0, self._drag_y))
+        except Exception:
+            pass
+        self.set_opacity(0.35)
+
+    def on_drag_end(self, _source, _drag, _delete):
+        self._drag_active = False
+        self.win._dragging_user = None
+        self.remove_css_class("drop-target")
+        self._spring_opacity(0.35, 1.0)
+
+    def on_drop_enter(self, _target, _x, _y):
+        if getattr(self.win, "_dragging_user", None) != self.user:
+            self.add_css_class("drop-target")
+        return Gdk.DragAction.MOVE
+
+    def on_drop_leave(self, _target):
+        self.remove_css_class("drop-target")
+
+    def on_drop(self, _target, value, _x, _y):
+        self.remove_css_class("drop-target")
+        if isinstance(value, str):
+            self.win.reorder_session(value, self.user)
+            return True
+        return False
 
     def on_power(self, *_):
         session = self.win._sessions.get(self.user, self.session)
@@ -2476,11 +2785,37 @@ class App(Adw.Application):
         self._had_sessions = False
         self._changelog_presented = False
         self._update_checked = False
+        self.tray = None
+
+    def ensure_tray(self):
+        if self.tray is None:
+            self.tray = tray.TrayIcon(self.tray_show, self.tray_quit, self.tray_stop_all)
+        if not self.tray.registered:
+            try:
+                self.tray._register_with_watcher()
+            except Exception:
+                pass
+        return bool(self.tray.registered)
+
+    def tray_show(self, *_):
+        if self.win:
+            self.win.set_visible(True)
+            self.win.present()
+
+    def tray_quit(self, *_):
+        if self.win:
+            self.win._allow_quit = True
+        self.quit()
+
+    def tray_stop_all(self, *_):
+        if self.win:
+            self.win.on_stop_all()
 
     def do_startup(self):
         Adw.Application.do_startup(self)
         for name, callback in (("settings", self.on_settings),
                                ("shortcuts", self.on_shortcuts),
+                               ("quit", self.tray_quit),
                                ("new-session", lambda *_: self.win and self.win.on_create()),
                                ("refresh", lambda *_: self.win and self.win.refresh(force=True))):
             action = Gio.SimpleAction.new(name, None)
@@ -2599,6 +2934,7 @@ class App(Adw.Application):
 
     def _continue_first_run(self):
         state = settings.load()
+        show_welcome = state.get("show_welcome", True)
         if not state.get("diagnostics_asked", False):
             self._show_diagnostics_prompt()
             return
@@ -2617,20 +2953,21 @@ class App(Adw.Application):
                 label = Gtk.Label(label=notes, wrap=True, selectable=True, xalign=0)
                 group.add(label)
                 page.add(group)
-                got_it = Gtk.Button(label="Got it")
-                got_it.add_css_class("suggested-action")
-                got_it.connect("clicked", lambda *_: dialog.close())
-                header.pack_end(got_it)
 
                 def dismissed(*_):
                     try:
                         changelog.acknowledge()
                     except OSError as error:
                         self.win.toast_msg(f"Could not save changelog acknowledgment: {error}")
+
+                got_it = Gtk.Button(label="Got it")
+                got_it.add_css_class("suggested-action")
+                got_it.connect("clicked", lambda *_: (dismissed(), dialog.close()))
+                header.pack_end(got_it)
                 dialog.connect("closed", dismissed)
                 self._changelog_dialog = dialog
                 dialog.present(self.win)
-        if not self._changelog_presented and not settings.load().get("guide_seen", False):
+        if show_welcome and not self._changelog_presented and not settings.load().get("guide_seen", False):
             state = settings.load()
             state["guide_seen"] = True
             settings.save(state)
@@ -2649,6 +2986,8 @@ class App(Adw.Application):
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.win = MainWindow(self)
+            if settings.load().get("close_to_tray", False):
+                self.ensure_tray()
             if settings.load().get("diagnostics_asked", False):
                 run_async(webhook.ensure_monitor, lambda *_: None)
         self.win.present()

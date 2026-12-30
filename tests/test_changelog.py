@@ -42,8 +42,8 @@ class ReleaseNotes(unittest.TestCase):
         pathlib.Path(settings.PATH).write_text('{"changelog_seen": []}')
         self.assertEqual(settings.load()["changelog_seen"], "")
 
-    def test_launcher_uses_fixed_macro_resolution(self):
+    def test_launcher_uses_configurable_resolution_with_1366_default(self):
         path = pathlib.Path(__file__).resolve().parents[1] / "src/rerdp/data/session-launcher.sh"
         text = path.read_text()
-        self.assertIn('-geometry "1366x768"', text)
-        self.assertNotIn('-geometry "${RERDP_GEOMETRY', text)
+        self.assertIn('GEOMETRY="${RERDP_GEOMETRY:-1366x768}"', text)
+        self.assertIn('-geometry "$GEOMETRY"', text)

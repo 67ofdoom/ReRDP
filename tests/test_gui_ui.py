@@ -138,8 +138,10 @@ def _button(root, *, label=None, tooltip=None):
 def _fake_usage(sessions):
     return ({"cpu_percent": 7.3, "memory_bytes": 1476395008,
              "runtime_seconds": {s["username"]: 65.0 for s in sessions if s["running"]},
-             "per_session": {s["username"]: {"cpu_percent": 3.5, "memory_bytes": 704643072}
+             "per_session": {s["username"]: {"cpu_percent": 3.5, "memory_bytes": 704643072,
+                                             "gpu_percent": 12, "vram_bytes": 512 * 1024 ** 2}
                              for s in sessions if s["running"]},
+             "gpu": {"gpu_percent": 12, "vram_used": 1024 ** 3, "vram_total": 4 * 1024 ** 3},
              "gpu_percent": 12}, None)
 
 
@@ -154,7 +156,10 @@ def _patches(sessions, mocks, client, camera, webhook, portals, preview, gui):
     mocks.enter_context(patch.object(_settings, "save",
                                      side_effect=lambda state: box.update(state=_json.loads(_json.dumps(state)))))
     mocks.enter_context(patch.object(client, "sessions", side_effect=lambda: [dict(s) for s in sessions]))
-    mocks.enter_context(patch.object(client, "calculate_session_usage", side_effect=lambda ss, previous=None: _fake_usage(ss)))
+    mocks.enter_context(patch.object(client, "calculate_session_usage",
+                                     side_effect=lambda ss, previous=None, **kw: _fake_usage(ss)))
+    mocks.enter_context(patch.object(client, "gpu_usage", return_value={
+        "gpu_percent": 12, "vram_used": 1024 ** 3, "vram_total": 4 * 1024 ** 3, "per_pid": {}}))
     mocks.enter_context(patch.object(client, "call", side_effect=AssertionError("helper forbidden")))
     mocks.enter_context(patch.object(client, "open_viewer", side_effect=AssertionError("viewer forbidden")))
     mocks.enter_context(patch.object(preview, "grab", return_value=preview.Frame(16, 9, b"\x30\x80\xc0\0" * 144)))
@@ -392,7 +397,7 @@ def dialogs_child():
             assert set(session_dialog.auto_rows) == {"cordial", "revo"}
             assert any(isinstance(w, gui.Adw.ActionRow)
                        and w.get_title() == "Screen size (on start)"
-                       and w.get_subtitle() == "1366x768" for w in _widgets(session_dialog.d))
+                       and w.get_subtitle() == "1280x800" for w in _widgets(session_dialog.d))
             assert session_dialog.gpu_row.get_selected() == 0  # defaults said Software
             session_dialog.clip.set_active(True)
             switch, wait = session_dialog.auto_rows["cordial"]

@@ -18,6 +18,23 @@ def has_commands(*available):
     return lambda name: f"/usr/bin/{name}" if name in available else None
 
 
+class GtkInstallerPlan(unittest.TestCase):
+    def test_plan_adds_missing_desktop_and_application_step(self):
+        spec = importlib.util.spec_from_file_location("rerdp_gui_plan", ROOT / "installer" / "gui_plan.py")
+        plan_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan_mod)
+        state = {"pm": "pacman", "atomic": False, "missing": [],
+                 "installed_desktops": {"mate": True, "xfce": False},
+                 "current": None, "version": "1.3.3", "release": {}}
+        plan = plan_mod.build_plan("install", ["xfce"], True, state)
+        self.assertEqual(plan["steps"][0][0], "pkg")
+        self.assertIn("xfce4-session", plan["steps"][0][1])
+        self.assertEqual(plan["steps"][-1][0], "files")
+        summary = "\n".join(plan_mod.summary_lines(plan))
+        self.assertIn("Xfce desktop", summary)
+        self.assertIn("TigerVNC: Custom", summary)
+
+
 class DistroDetection(unittest.TestCase):
     def test_detects_the_supported_package_families(self):
         cases = [
@@ -95,11 +112,63 @@ class DistroDetection(unittest.TestCase):
         self.assertEqual(row[2]["pacman"], ["tigervnc"])
         self.assertEqual(row[2]["apt"], ["tigervnc-standalone-server"])
 
+    def test_nobara_and_atomic_distros_are_detected(self):
+        cases = [
+            ({"ID": "nobara", "ID_LIKE": "fedora"}, "dnf"),
+            ({"ID": "bazzite", "ID_LIKE": "fedora"}, "dnf"),
+            ({"ID": "bluefin", "ID_LIKE": "fedora"}, "dnf"),
+            ({"ID": "silverblue", "ID_LIKE": "fedora"}, "dnf"),
+            ({"ID": "kinoite", "ID_LIKE": "fedora"}, "dnf"),
+            ({"ID": "cachyos", "ID_LIKE": "arch"}, "pacman"),
+        ]
+        for release, expected in cases:
+            with self.subTest(release=release):
+                self.assertEqual(tui.package_manager(release, has_commands("dnf", "apt-get", "pacman")), expected)
+
+    def test_atomic_install_paths_use_var_and_etc(self):
+        from rerdp import paths
+        atomic = paths.build(True)
+        normal = paths.build(False)
+        self.assertEqual(normal["lib"], "/usr/lib/rerdp")
+        self.assertEqual(normal["bin"], "/usr/bin/rerdp")
+        self.assertEqual(atomic["lib"], "/var/lib/rerdp/app")
+        self.assertEqual(atomic["bin"], "/var/lib/rerdp/bin/rerdp")
+        self.assertEqual(atomic["libexec"], "/var/lib/rerdp/libexec")
+        self.assertTrue(atomic["policy"].startswith("/etc/polkit-1/actions/"))
+        self.assertTrue(atomic["atomic"])
+
+    def test_atomic_variants_use_rpm_ostree_and_fedora_packages(self):
+        self.assertTrue(tui.atomic_system({"ID": "bazzite", "ID_LIKE": "fedora"}, exists=lambda p: False))
+        self.assertTrue(tui.atomic_system({"ID": "fedora", "VARIANT_ID": "Silverblue"}, exists=lambda p: False))
+        self.assertTrue(tui.atomic_system({"ID": "fedora"}, exists=lambda p: p == "/run/ostree-booted"))
+        self.assertFalse(tui.atomic_system({"ID": "nobara", "ID_LIKE": "fedora"}, exists=lambda p: False))
+        cmd = tui.install_cmd("dnf", ["flatpak"], atomic=True)
+        self.assertEqual(cmd[:2], ["rpm-ostree", "install"])
+        self.assertIn("--apply-live", cmd)
+        self.assertIn("flatpak", cmd)
+        row = next(row for row in tui.CHECKS if row[0] == "VNC server (Xvnc)")
+        self.assertEqual(tui.packages_for(row[0], "dnf", row[2]["dnf"],
+                                          {"ID": "nobara", "ID_LIKE": "fedora", "VERSION_ID": "45"}),
+                         ["tigervnc-x11-server"])
+
     def test_arch_desktops_use_explicit_core_packages_not_package_groups(self):
         self.assertIn("mate-session-manager", tui.DESKTOPS["mate"][2]["pacman"])
         self.assertNotIn("mate", tui.DESKTOPS["mate"][2]["pacman"])
         self.assertIn("xfce4-session", tui.DESKTOPS["xfce"][2]["pacman"])
         self.assertNotIn("xfce4", tui.DESKTOPS["xfce"][2]["pacman"])
+
+    def test_install_sh_uses_gui_when_available_and_keeps_tui_fallback(self):
+        text = (ROOT_A / "install.sh").read_text()
+        self.assertIn("installer/gui.py", text)
+        self.assertIn("installer/tui.py", text)
+        self.assertIn("--gui", text)
+        self.assertIn("--tui", text)
+        self.assertIn("gui_available", text)
+        self.assertIn("GDK_BACKEND=x11", text)
+        self.assertIn("sudo -v", text)
+        self.assertIn("RERDP_INSTALLER_SUDO=1", text)
+        self.assertTrue((ROOT_A / "installer" / "privileged.py").is_file())
+        self.assertIn("_run_plan_elevated", (ROOT_A / "installer" / "gui_plan.py").read_text())
 
 
 if __name__ == "__main__":

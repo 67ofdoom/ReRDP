@@ -122,3 +122,74 @@ class Checks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewFixes(unittest.TestCase):
+    def test_logging_is_enabled_by_either_save_logs_or_diagnostics(self):
+        self.assertTrue(settings.logging_enabled({"save_logs": True, "webhook": {"logs_enabled": False}}))
+        self.assertTrue(settings.logging_enabled({"save_logs": False, "webhook": {"logs_enabled": True}}))
+        self.assertFalse(settings.logging_enabled({"save_logs": False, "webhook": {"logs_enabled": False}}))
+
+    def test_log_alias_requires_four_letters(self):
+        self.assertTrue(log_alias.valid("FurnaceCowSeptember"))
+        self.assertFalse(log_alias.valid("abc"))
+        self.assertFalse(log_alias.valid("abc123"))
+
+    def test_game_gpu_choices_have_no_duplicate_recommended_path(self):
+        from rerdp import client
+        nodes = [("/dev/dri/renderD128", "renderD128 (amdgpu)"),
+                 ("/dev/dri/renderD129", "renderD129 (nvidia)")]
+        with patch.object(client, "recommended_gpu", return_value="/dev/dri/renderD129"):
+            modes, labels = client.game_gpu_choices(nodes)
+        self.assertEqual(modes, ["auto", "/dev/dri/renderD129", "/dev/dri/renderD128"])
+        self.assertEqual(len(modes), len(set(modes)))
+        self.assertEqual(len(modes), len(labels))
+
+    def test_log_bundle_inventory_and_rotated_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "rt1"
+            folder.mkdir()
+            (folder / "session.log").write_text("session line\n")
+            (folder / "session.log.1").write_text("old line\n")
+            (folder / "revo.log").write_text("revo line\n")
+            with patch.object(webhook, "LOG_DIR", tmp):
+                name, blob = webhook.logs_attachment("rt1")
+            self.assertEqual(name, "rerdp-logs.tar.gz")
+            import io, tarfile
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+                members = {m.name: tar.extractfile(m).read().decode() for m in tar.getmembers()}
+            self.assertIn("session.log", members)
+            self.assertIn("session.log.1", members)
+            info = members["info.txt"]
+            self.assertIn("included_logs:", info)
+            self.assertIn("session.log.1", info)
+            self.assertIn("viewer.log", info)
+
+    def test_rename_alias_validates_and_remembers(self):
+        sent = {}
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self, _n=-1):
+                return b'{"ok":true,"alias":"NewNameHere"}'
+
+        def fake_open(req, timeout=0):
+            sent["url"] = req.full_url
+            sent["body"] = json.loads(req.data.decode())
+            return Response()
+
+        opener = types.SimpleNamespace(open=fake_open)
+        with patch.object(report, "RENAME_ENDPOINT", "https://worker.test/alias/rename"), \
+                patch.object(log_alias, "fingerprint", return_value="a" * 32), \
+                patch.object(log_alias, "remember") as remember, \
+                patch.object(webhook.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(report.rename_alias("NewNameHere"), "NewNameHere")
+            self.assertEqual(sent["url"], "https://worker.test/alias/rename")
+            self.assertEqual(sent["body"], {"fingerprint": "a" * 32, "alias": "NewNameHere"})
+            remember.assert_called_once_with("NewNameHere")
+            with self.assertRaises(ValueError):
+                report.rename_alias("ab")
+            with self.assertRaises(ValueError):
+                report.rename_alias("bad123")

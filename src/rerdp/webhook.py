@@ -114,14 +114,18 @@ def logs_attachment(user):
         return None
     folder = os.path.join(LOG_DIR, str(user))
     parts = []
-    for name in ("session.log", "cordial.log", "revo.log", "viewer.log"):
+    present, missing = [], []
+    for name in ("session.log", "session.log.1", "viewer.log", "viewer.log.1",
+                 "cordial.log", "cordial.log.1", "revo.log", "revo.log.1"):
         path = os.path.join(folder, name)
         try:
             if os.path.getsize(path) == 0:
+                missing.append(name)
                 continue
             parts.append((name, _upload_text(scrub(_tail(path), user))))
+            present.append(name)
         except OSError:
-            continue
+            missing.append(name)
     if not parts:
         return None
     from . import __display_version__, log_alias
@@ -135,7 +139,10 @@ def logs_attachment(user):
     except Exception:
         mode = game_mode = "unknown"
     info = (f"ReRDP {__display_version__}\nsession {log_alias.session_label(user)}\n"
-            f"kernel {platform.release()}\ngraphics {mode}\ngames_gpu {game_mode}\n")
+            f"kernel {platform.release()}\ngraphics {mode}\ngames_gpu {game_mode}\n"
+            f"included_logs: {', '.join(present)}\n"
+            f"missing_logs: {', '.join(missing) or 'none'}\n"
+            f"usage:\n{usage_info()}\n")
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for name, text in [("info.txt", info), *parts]:
@@ -193,6 +200,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class Delivery:
     status: str
     retry_after: float = 0
+    queued: bool = False
 
 
 def deliver(url, body, attachment=None, validate=None):
@@ -378,17 +386,39 @@ def cpu_temperature():
     return f"{max(values):.1f} °C" if values else "unavailable"
 
 
+def usage_info(delay=0.2):
+    """Snapshot for uploaded logs, with session names replaced by log labels."""
+    try:
+        from . import client, log_alias
+        sessions = client.sessions()
+        clean = [dict(s, name=log_alias.session_label(s.get("username", ""))) for s in sessions]
+        running = [s for s in clean if s.get("running")]
+        if not running:
+            return usage_snapshot(clean)[0]
+        _, sample = usage_snapshot(clean)
+        time.sleep(delay)
+        return usage_snapshot(clean, sample)[0]
+    except Exception:
+        return "unavailable"
+
+
 def usage_snapshot(sessions, previous=None):
-    from . import client
+    from . import client, diagnose
     running = [s for s in sessions if s["running"]]
     processes = client._read_process_snapshot({s["uid"] for s in running if "uid" in s})
     now = time.monotonic()
-    total, sample = client.calculate_session_usage(running, processes, previous, now=now)
+    gpu = client.gpu_usage()
+    total, sample = client.calculate_session_usage(running, processes, previous, now=now, gpu=gpu)
     cpu = total["cpu_percent"]
     lines = [f"Running sessions: {len(running)}",
              f"Session CPU: {'sampling' if cpu is None else f'{cpu:.1f}%'}",
              f"Session private RAM: {client.format_memory(total['memory_bytes'])}",
              f"CPU temperature: {cpu_temperature()}"]
+    if gpu:
+        lines.append(f"GPU: {gpu['gpu_percent']:.0f}%")
+        if gpu.get("vram_total"):
+            lines.append(f"VRAM: {client.format_memory(gpu.get('vram_used', 0))}"
+                         f" / {client.format_memory(gpu['vram_total'])}")
     try:
         with open("/proc/meminfo") as stream:
             mem = {p[0].rstrip(":"): int(p[1]) * 1024 for line in stream if len(p := line.split()) >= 2}
@@ -397,12 +427,21 @@ def usage_snapshot(sessions, previous=None):
     except (OSError, ValueError, KeyError):
         lines.append("System RAM: unavailable")
     for session in running[:20]:
-        one, _ = client.calculate_session_usage([session], processes, previous, now=now)
+        one, _ = client.calculate_session_usage([session], processes, previous, now=now, gpu=gpu)
         cpu = one["cpu_percent"]
         uptime = one["runtime_seconds"].get(session["username"])
-        lines.append(f"{session['name']}: CPU {'sampling' if cpu is None else f'{cpu:.1f}%'}, "
-                     f"RAM {client.format_memory(one['memory_bytes'])}, "
-                     f"uptime {client.format_runtime(uptime) if uptime is not None else 'unavailable'}")
+        line = (f"{session['name']}: CPU {'sampling' if cpu is None else f'{cpu:.1f}%'}, "
+                f"RAM {client.format_memory(one['memory_bytes'])}, "
+                f"uptime {client.format_runtime(uptime) if uptime is not None else 'unavailable'}")
+        entry = one["per_session"].get(session["username"]) or {}
+        if entry.get("gpu_percent") is not None:
+            line += f", GPU {entry['gpu_percent']:.0f}%"
+        if entry.get("vram_bytes"):
+            line += f", VRAM {client.format_memory(entry['vram_bytes'])}"
+        fps = diagnose.cordial_fps(session["username"])
+        if fps is not None:
+            line += f", FPS {fps}"
+        lines.append(line)
     if len(running) > 20:
         lines.append(f"… and {len(running) - 20} more sessions (included in totals).")
     return "\n".join(lines), sample
@@ -429,7 +468,8 @@ class Monitor:
         self.signature = None
         self.previous = None
         self.expected, self.recent = {}, {}
-        self.next_health = self.next_attempt = self.next_diag = 0
+        self.next_health = self.next_attempt = self.next_diag = self.next_outbox = 0
+        self.outbox_wait = 60
         self.idle_since = None
         self.last_logs = 0
 
@@ -444,6 +484,20 @@ class Monitor:
             except ValueError:
                 return False
         running = any(s["running"] for s in sessions)
+        pending_reports = 0
+        if cfg.get("logs_enabled"):
+            from . import report
+            if report.configured():
+                pending_reports = report.pending_count()
+                if pending_reports and mono >= self.next_outbox:
+                    sent, wait = report.flush_pending(limit=5)
+                    pending_reports = report.pending_count()
+                    if pending_reports:
+                        self.outbox_wait = 300 if wait >= 300 else min(1800, max(60, self.outbox_wait * 2))
+                        self.next_outbox = mono + self.outbox_wait
+                    else:
+                        self.outbox_wait = 60
+                        self.next_outbox = mono + (5 if sent else 60)
         self.idle_since = None if running else (mono if self.idle_since is None else self.idle_since)
         if cfg.get("logs_enabled") and running:
             if not self.last_logs:
@@ -474,7 +528,7 @@ class Monitor:
                 sent = None
             if sent is None:
                 expired.append(event["id"])
-            elif sent.status == "ok":
+            elif sent.status == "ok" or getattr(sent, "queued", False):
                 acknowledge([event["id"]])
                 self.next_diag = mono + 5
             else:
@@ -531,7 +585,7 @@ class Monitor:
                 result = None
             if result is not None:
                 self.next_attempt = mono + (5 if result.status == "ok" else max(5, result.retry_after))
-        return running or (bool(pending) and mono - self.idle_since < 60)
+        return running or (bool(pending) and mono - self.idle_since < 60) or pending_reports > 0
 
 
 def _monitor_lock():
@@ -541,16 +595,18 @@ def _monitor_lock():
 
 def ensure_monitor():
     """Start at most one detached worker, without putting secrets in argv."""
-    from . import client, settings
+    from . import client, settings, report
     try:
         cfg = settings.load()["webhook"]
         if not cfg["enabled"] and not cfg["logs_enabled"]:
             return
-        if cfg["enabled"]:
+        pending_reports = report.pending_count() if cfg["logs_enabled"] else 0
+        if cfg["enabled"] and not cfg["logs_enabled"]:
             if not (cfg["usage_enabled"] or cfg["errors_enabled"] or events()):
                 return
+        if cfg["enabled"]:
             validate_url(cfg["url"])
-        if not any(s["running"] for s in client.sessions()) and not events():
+        if not any(s["running"] for s in client.sessions()) and not events() and not pending_reports:
             return
         with _monitor_lock() as lock:
             try:
@@ -568,7 +624,7 @@ def ensure_monitor():
 
 
 def monitor(settings_path):
-    from . import client, settings
+    from . import client, settings, report
     settings.PATH = os.path.abspath(settings_path)
     with _monitor_lock() as lock:
         try:
@@ -582,7 +638,8 @@ def monitor(settings_path):
                 cfg = settings.load()["webhook"]
                 if not cfg["enabled"] and not cfg["logs_enabled"]:
                     return
-                if cfg["enabled"] and not (cfg["usage_enabled"] or cfg["errors_enabled"] or events()):
+                if cfg["enabled"] and not cfg["logs_enabled"] and not (
+                        cfg["usage_enabled"] or cfg["errors_enabled"] or events()):
                     return
                 if not worker.step(client.sessions(), cfg, time.time(), time.monotonic()):
                     return

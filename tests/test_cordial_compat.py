@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,57 @@ class RevoLog(unittest.TestCase):
                 f.write(b"second\n")
             self.assertEqual(rotated.read_bytes(), b"x" * (1024 * 1024 - 4) + b"TAIL")
             self.assertEqual(path.read_bytes(), b"second\n")
+
+
+class FakeRFBSocket:
+    def __init__(self):
+        self.incoming = bytearray(
+            b"RFB 003.008\n" + b"\x01\x01" + b"\x00\x00\x00\x00"
+            + struct.pack(">HH", 800, 600) + b"\x00" * 16 + struct.pack(">I", 4) + b"test")
+        self.sent = []
+
+    def settimeout(self, _timeout):
+        pass
+
+    def connect(self, _path):
+        pass
+
+    def recv(self, n):
+        data = bytes(self.incoming[:n])
+        del self.incoming[:n]
+        return data
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def close(self):
+        pass
+
+
+class RevoStartHotkey(unittest.TestCase):
+    def test_send_vnc_key_presses_and_releases_f1(self):
+        fake = FakeRFBSocket()
+        with patch.object(compat.socket, "socket", return_value=fake), \
+                patch.dict(os.environ, {"RERDP_SOCK": "/tmp/fake-vnc.sock"}):
+            self.assertTrue(compat.send_vnc_key(0xFFBE))
+        self.assertIn(struct.pack(">BBHI", 4, 1, 0, 0xFFBE), fake.sent)
+        self.assertIn(struct.pack(">BBHI", 4, 0, 0, 0xFFBE), fake.sent)
+
+    def test_send_vnc_key_needs_socket_path(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(compat.send_vnc_key(0xFFBE))
+
+    def test_press_start_hotkey_uses_f1_keysym(self):
+        with patch.object(compat, "send_vnc_key", return_value=True) as send:
+            self.assertTrue(compat.press_start_hotkey())
+        send.assert_called_once_with(0xFFBE)
+
+    def test_consume_auto_f1_only_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "revo-f1").write_text("1\n")
+            with patch.dict(os.environ, {"RERDP_SOCK": os.path.join(root, "vnc.sock")}):
+                self.assertTrue(compat.consume_auto_f1())
+                self.assertFalse(compat.consume_auto_f1())
 
 
 class Compat(unittest.TestCase):

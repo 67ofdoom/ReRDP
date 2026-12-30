@@ -8,16 +8,16 @@ import subprocess
 import sys
 import time
 
-from . import settings, camera
+from . import settings, camera, paths
 from . import validate as V
 from .registry import Registry, listening, probe, probe_rfb
 
 STATE_DIR = "/var/lib/rerdp"
 RUN_DIR = "/run/rerdp"
 LOG_DIR = "/var/log/rerdp"
-APPS = (("cordial", "ReRDP Cordial", "/usr/bin/rerdp cordial --no-ui", 3),
-        ("revo", "ReRDP Revolution Macro", "/usr/bin/rerdp revo", 45))
-LIBEXEC = "/usr/libexec/rerdp"
+APPS = (("cordial", "ReRDP Cordial", paths.BIN + " cordial --no-ui", 2),
+        ("revo", "ReRDP Revolution Macro", paths.BIN + " revo", 10))
+LIBEXEC = paths.LIBEXEC
 
 
 class HelperFailed(RuntimeError):
@@ -99,7 +99,7 @@ def _read_process_snapshot(uids):
 
 
 def calculate_session_usage(sessions, processes=None, previous=None, now=None,
-                            clock_ticks=None, page_size=None, cpu_count=None):
+                            clock_ticks=None, page_size=None, cpu_count=None, gpu=None):
     """Return combined session CPU and private RAM and per-session Xvnc uptime, plus the next CPU sample."""
     uids = {}
     for session in sessions:
@@ -163,7 +163,31 @@ def calculate_session_usage(sessions, processes=None, previous=None, now=None,
         percent = None
         if cpu_percent is not None:
             percent = per_uid_delta.get(uid, 0) / clock_ticks / interval / cpu_count * 100.0
-        per_session[username] = {"memory_bytes": per_uid_memory.get(uid, 0), "cpu_percent": percent}
+        per_session[username] = {"memory_bytes": per_uid_memory.get(uid, 0), "cpu_percent": percent,
+                                 "gpu_percent": None, "vram_bytes": 0}
+    if gpu:
+        pid_uid = {}
+        for p in processes:
+            try:
+                pid_uid[int(p["pid"])] = int(p["uid"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        for raw_pid, info in (gpu.get("per_pid") or {}).items():
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            username = uids.get(pid_uid.get(pid))
+            if username not in per_session:
+                continue
+            entry = per_session[username]
+            entry["vram_bytes"] += max(0, int((info or {}).get("vram_bytes", 0)))
+            percent = (info or {}).get("gpu_percent")
+            if percent is not None:
+                entry["gpu_percent"] = max(entry["gpu_percent"] or 0, int(percent))
+        for entry in per_session.values():
+            if entry["gpu_percent"] is None and entry["vram_bytes"]:
+                entry["gpu_percent"] = gpu.get("gpu_percent")
 
     usage = {"cpu_percent": cpu_percent, "memory_bytes": memory_bytes, "runtime_seconds": runtime,
              "per_session": per_session}
@@ -187,10 +211,105 @@ def format_memory(byte_count):
     return f"{amount / (1024 ** 3):.1f} GB"
 
 
+_GPU_CACHE = {"time": -999.0, "value": None}
+
+
+def gpu_usage(force=False):
+    """Return overall GPU utilisation, VRAM and per-process GPU data, or None."""
+    now = time.monotonic()
+    if not force and now - _GPU_CACHE["time"] < 3:
+        cached = _GPU_CACHE["value"]
+        return dict(cached) if cached else None
+    percents, used, total = [], 0, 0
+    per_pid = {}
+    for card in glob.glob("/sys/class/drm/card*/device"):
+        try:
+            with open(os.path.join(card, "gpu_busy_percent")) as stream:
+                percents.append(min(100, max(0, int(stream.read().strip()))))
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(os.path.join(card, "mem_info_vram_used")) as stream:
+                used += max(0, int(stream.read().strip()))
+            with open(os.path.join(card, "mem_info_vram_total")) as stream:
+                total += max(0, int(stream.read().strip()))
+        except (OSError, ValueError):
+            pass
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            result = subprocess.run(
+                [smi, "--query-gpu=utilization.gpu,memory.used,memory.total",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2, check=False)
+            for line in result.stdout.splitlines():
+                parts = [part.strip() for part in line.split(",")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    percents.append(min(100, max(0, int(float(parts[0])))))
+                    used += max(0, int(float(parts[1]) * 1024 * 1024))
+                    total += max(0, int(float(parts[2]) * 1024 * 1024))
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            result = subprocess.run(
+                [smi, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2, check=False)
+            for line in result.stdout.splitlines():
+                parts = [part.strip() for part in line.split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    per_pid.setdefault(int(parts[0]), {})["vram_bytes"] = max(
+                        0, int(float(parts[1]) * 1024 * 1024))
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            result = subprocess.run(
+                [smi, "pmon", "-c", "1"], capture_output=True, text=True, timeout=2, check=False)
+            for line in result.stdout.splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                try:
+                    pid = int(parts[1])
+                    if parts[3] != "-":
+                        per_pid.setdefault(pid, {})["gpu_percent"] = min(
+                            100, max(0, int(float(parts[3]))))
+                except ValueError:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+    value = None
+    if percents:
+        value = {"gpu_percent": max(percents), "vram_used": used, "vram_total": total,
+                 "per_pid": per_pid}
+    _GPU_CACHE["time"], _GPU_CACHE["value"] = now, value
+    return dict(value) if value else None
+
+
+def format_gpu_usage(gpu):
+    if not gpu:
+        return ""
+    text = f"GPU {max(0.0, min(100.0, float(gpu.get('gpu_percent', 0)))):.0f}%"
+    if gpu.get("vram_total"):
+        text += f" · VRAM {format_memory(gpu.get('vram_used', 0))} / {format_memory(gpu['vram_total'])}"
+    return text
+
+
 def format_session_usage(usage):
     cpu = usage.get("cpu_percent")
     cpu_text = "-" if cpu is None else f"{max(0.0, cpu):.1f}%"
-    return f"All sessions · CPU {cpu_text} · RAM {format_memory(usage.get('memory_bytes', 0))}"
+    text = f"All sessions · CPU {cpu_text} · RAM {format_memory(usage.get('memory_bytes', 0))}"
+    gpu = format_gpu_usage(usage.get("gpu"))
+    return f"{text} · {gpu}" if gpu else text
 
 
 def profile_catalog():
@@ -258,6 +377,15 @@ def generate_username():
     return f"rerdp{n}"
 
 
+def _arg_user(args):
+    for index, value in enumerate(args):
+        if value == "--user" and index + 1 < len(args):
+            return args[index + 1]
+        if isinstance(value, str) and value.startswith("--user="):
+            return value.split("=", 1)[1]
+    return ""
+
+
 def _helper_cmd(role):
     prod = os.path.join(LIBEXEC, f"rerdp-{role}")
     if os.path.exists(prod) and shutil.which("pkexec") and os.geteuid() != 0:
@@ -268,7 +396,7 @@ def _helper_cmd(role):
 
 
 def call(role, verb, *args, stdin=None):
-    flags = ["--log"] if settings.load()["save_logs"] else []
+    flags = ["--log"] if settings.logging_enabled() else []
     p = subprocess.run([*_helper_cmd(role), *flags, verb, *args], input=stdin, text=True, capture_output=True)
     try:
         res = json.loads(p.stdout.strip().splitlines()[-1])
@@ -276,12 +404,12 @@ def call(role, verb, *args, stdin=None):
         message = ("cancelled or not authorised" if p.returncode in (126, 127) else
                    (p.stderr.strip()[-300:] or "no answer from the helper"))
         from .webhook import notify_error
-        notify_error(f"{verb} failed: {message}")
+        notify_error(f"{verb} failed: {message}", _arg_user(args))
         raise HelperFailed(message)
     if not res.get("ok"):
         message = res.get("error", "failed")
         from .webhook import notify_error
-        notify_error(f"{verb} failed: {message}")
+        notify_error(f"{verb} failed: {message}", _arg_user(args))
         raise HelperFailed(message)
     return res
 
@@ -418,6 +546,25 @@ def card_gpu_label(user):
     return gpu_display_name(rec) if rec else "Software"
 
 
+def game_gpu_choices(nodes=None, rec=None):
+    """Unique GPU options: Automatic, Recommended, then each other render node once."""
+    nodes = render_nodes() if nodes is None else list(nodes)
+    rec = recommended_gpu() if rec is None else rec
+    modes, labels = ["auto"], ["Automatic"]
+    if rec:
+        rec_label = next((lab for path, lab in nodes if path == rec), rec)
+        friendly = ("NVIDIA" if "(nvidia)" in rec_label else
+                    "AMD" if "amd" in rec_label or "radeon" in rec_label else rec_label)
+        modes.append(rec)
+        labels.append(f"Recommended ({friendly})")
+    for path, label in nodes:
+        if path == rec:
+            continue
+        modes.append(path)
+        labels.append(label)
+    return modes, labels
+
+
 def recommended_gpu():
     """Render node this computer should use for games: NVIDIA first, then AMD, else the first one."""
     nodes = render_nodes()
@@ -428,10 +575,15 @@ def recommended_gpu():
     return nodes[0][0] if nodes else None
 
 
-def start(user):
+def start(user, auto_restarted=False):
     push_autostart(user)
-    result = call("session", "start", "--user", user, "--gpu", gpu_mode(user),
-                  "--game-gpu", game_gpu(user))
+    args = ["session", "start", "--user", user, "--gpu", gpu_mode(user),
+            "--game-gpu", game_gpu(user)]
+    if settings.load().get("block_notifications"):
+        args.append("--block-notifications")
+    if auto_restarted and settings.load().get("revo_f1_after_restart"):
+        args.append("--revo-f1")
+    result = call(*args)
     from .webhook import ensure_monitor
     ensure_monitor()
     return result
@@ -444,6 +596,10 @@ def stop(user):
     from .portals import schedule_recovery
     schedule_recovery()
     return result
+
+
+def set_geometry(user, geometry):
+    return call("session", "set-geometry", "--user", user, "--geometry", geometry)
 
 
 def diagnose_session(user):
@@ -460,7 +616,7 @@ def set_desktop(user, desktop):
 
 
 def save_viewer_log(user, output):
-    if not settings.load()["save_logs"] or not output:
+    if not settings.logging_enabled() or not output:
         return None
     return call("session", "viewer-log", "--user", user, stdin=output[-16 * 1024:])
 

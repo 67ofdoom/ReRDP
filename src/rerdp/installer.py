@@ -15,13 +15,34 @@ import sys
 import tarfile
 import tempfile
 
-LIB = "/usr/lib/rerdp"
-LIBEXEC = "/usr/libexec/rerdp"
-BIN = "/usr/bin/rerdp"
-POLICY = "/usr/share/polkit-1/actions/org.rerdp.policy"
-PROFILE_POLICY = "/usr/share/polkit-1/actions/org.rerdp.profiles.policy"
-DESKTOP = "/usr/share/applications/org.rerdp.ReRdp.desktop"
-ICON = "/usr/share/icons/hicolor/scalable/apps/org.rerdp.ReRdp.svg"
+from . import paths
+
+LIB = paths.LIB
+LIBEXEC = paths.LIBEXEC
+BIN = paths.BIN
+POLICY = paths.POLICY
+PROFILE_POLICY = paths.PROFILE_POLICY
+
+
+def _share_root():
+    if not paths.ATOMIC:
+        return "/usr/share"
+    uid = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
+    if uid and uid.isdigit():
+        try:
+            import pwd
+            home = pwd.getpwuid(int(uid)).pw_dir
+            return os.path.join(home, ".local", "share")
+        except (KeyError, ValueError):
+            pass
+    return "/usr/local/share"
+
+
+SHARE = _share_root()
+DESKTOP = os.path.join(SHARE, "applications", "org.rerdp.ReRdp.desktop")
+ICON = os.path.join(SHARE, "icons", "hicolor", "scalable", "apps", "org.rerdp.ReRdp.svg")
+ICON_ROOT = os.path.join(SHARE, "icons", "hicolor")
+DESKTOP_DIR = os.path.join(SHARE, "applications")
 KEEP_VERSIONS = 2
 MAX_FILES = 800
 MAX_BYTES = 80 * 1024 * 1024
@@ -165,13 +186,36 @@ def _static_files(vdir):
     _write(os.path.join(LIBEXEC, "rerdp-admin"), WRAPPER % "admin", 0o755)
     _write(os.path.join(LIBEXEC, "rerdp-profiles"), WRAPPER % "profiles", 0o755)
     _write(BIN, CLI, 0o755)
+    replacements = {
+        "org.rerdp.policy": [("/usr/libexec/rerdp", LIBEXEC)],
+        "org.rerdp.profiles.policy": [("/usr/libexec/rerdp", LIBEXEC)],
+        "org.rerdp.ReRdp.desktop": [("Exec=/usr/bin/rerdp", "Exec=" + BIN)],
+    }
     for src, dst in (("org.rerdp.policy", POLICY), ("org.rerdp.profiles.policy", PROFILE_POLICY),
                      ("org.rerdp.ReRdp.desktop", DESKTOP), ("org.rerdp.ReRdp.svg", ICON)):
         with open(os.path.join(vdir, "data", src), "rb") as f:
             data = f.read()
+        if src.endswith((".policy", ".desktop")):
+            text = data.decode()
+            for old, new in replacements.get(src, ()):
+                text = text.replace(old, new)
+            data = text.encode()
         _write(dst, data, 0o644)
     manifest = [os.path.join(LIBEXEC, "rerdp-session"), os.path.join(LIBEXEC, "rerdp-admin"),
                 os.path.join(LIBEXEC, "rerdp-profiles"), BIN, POLICY, PROFILE_POLICY, DESKTOP, ICON]
+    if paths.ATOMIC:
+        link = "/usr/local/bin/rerdp"
+        try:
+            os.makedirs("/usr/local/bin", mode=0o755, exist_ok=True)
+            if os.path.lexists(link) and not os.path.islink(link):
+                pass
+            else:
+                if os.path.lexists(link):
+                    os.unlink(link)
+                os.symlink(BIN, link)
+                manifest.append(link)
+        except OSError:
+            pass
     _write(os.path.join(LIB, "install-manifest.txt"), "\n".join(manifest) + "\n", 0o644)
 
 
@@ -239,13 +283,20 @@ def install_from_tree(tree):
     migrate_state()
     _switch(version)
     _prune()
-    for cmd in (["gtk-update-icon-cache", "-q", "-t", "/usr/share/icons/hicolor"], ["update-desktop-database", "-q"]):
+    for cmd in (["gtk-update-icon-cache", "-q", "-t", ICON_ROOT], ["update-desktop-database", "-q", DESKTOP_DIR]):
         if shutil.which(cmd[0]):
             subprocess.run(cmd, capture_output=True)
     return version
 
 
+def package_managed():
+    return os.path.exists(os.path.join(LIB, "package-managed"))
+
+
 def update_from_archive(path):
+    if package_managed():
+        raise InstallError("ReRDP was installed by your system package manager; "
+                           "update it with your package manager instead of an archive")
     version, tmp = read_archive(path)
     try:
         cur = current_version()
@@ -258,6 +309,9 @@ def update_from_archive(path):
 
 
 def rollback():
+    if package_managed():
+        raise InstallError("ReRDP was installed by your system package manager; "
+                           "manage versions with your package manager instead")
     prev = previous_version()
     if not prev:
         raise InstallError("there is no previous version to go back to")

@@ -10,6 +10,8 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,8 +21,25 @@ SOBER = "org.vinegarhq.Sober"
 CORDIAL = "io.github.luohoa97.Cordial"
 CORDIAL_IDS = (CORDIAL, "io.github.luohua97.Cordial", "io.github.luoha97.Cordial")
 REVO = "com.revolutionmacro.RevolutionMacro"
-SPAWN = "/usr/bin/flatpak-spawn"
-CLI = "/usr/bin/rerdp" if os.path.exists("/usr/bin/rerdp") else sys.executable
+SPAWN_CANDIDATES = ("/usr/bin/flatpak-spawn", "/usr/local/bin/flatpak-spawn",
+                    "/usr/libexec/flatpak-xdg-utils/flatpak-spawn",
+                    "/usr/lib/flatpak-xdg-utils/flatpak-spawn",
+                    "/usr/libexec/flatpak-spawn")
+
+
+def flatpak_spawn_path():
+    for path in SPAWN_CANDIDATES:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    found = shutil.which("flatpak-spawn")
+    if found:
+        return found
+    return None
+
+
+SPAWN = flatpak_spawn_path() or SPAWN_CANDIDATES[0]
+from . import paths
+CLI = paths.BIN if os.path.exists(paths.BIN) else sys.executable
 REGISTRY = "/var/lib/rerdp/sessions.json"
 
 
@@ -346,7 +365,7 @@ def ensure_user_shim():
         "[ \"$m\" = sober ] && exec /usr/bin/flatpak \"$@\"\n"
         "p=$(cat \"$C/cordial-profile\" 2>/dev/null)\n"
         "case \"$p\" in ''|*[!A-Za-z0-9_-]*) exec /usr/bin/flatpak \"$@\" ;; esac\n"
-        "exec /usr/bin/rerdp cordial-compat --flatpak \"$p\" \"$@\"\n")
+        "exec " + paths.BIN + " cordial-compat --flatpak \"$p\" \"$@\"\n")
     xdg = base / "xdg-open"
     xdg.write_text(
         "#!/bin/sh\n"
@@ -358,7 +377,7 @@ def ensure_user_shim():
         "p=$(cat \"$C/cordial-profile\" 2>/dev/null)\n"
         "case \"${1:-}\" in\n"
         "  roblox:*|roblox-player:*) case \"$p\" in ''|*[!A-Za-z0-9_-]*) ;; *) "
-        "exec /usr/bin/rerdp cordial-compat --flatpak \"$p\" run " + SOBER + " \"$1\" ;; esac ;;\n"
+        "exec " + paths.BIN + " cordial-compat --flatpak \"$p\" run " + SOBER + " \"$1\" ;; esac ;;\n"
         "esac\n"
         "exec /usr/bin/xdg-open \"$@\"\n")
     for path in (flatpak, xdg):
@@ -484,6 +503,84 @@ def installed_revo_id(flatpak="/usr/bin/flatpak"):
     return ids[0] if ids else None
 
 
+def send_vnc_key(keysym, sock=None):
+    """Press and release one key through the session's VNC socket.
+
+    Revo ignores XTEST/xdotool events under Xvnc but accepts the VNC server's own
+    keyboard injection, which is the same path as a real viewer key press.
+    """
+    path = sock or os.environ.get("RERDP_SOCK")
+    if not path:
+        return False
+    stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stream.settimeout(5)
+    try:
+        stream.connect(path)
+        def exact(n):
+            data = b""
+            while len(data) < n:
+                chunk = stream.recv(n - len(data))
+                if not chunk:
+                    raise EOFError
+                data += chunk
+            return data
+        exact(12)
+        stream.sendall(b"RFB 003.008\n")
+        count = exact(1)[0]
+        if count == 0:
+            return False
+        types = exact(count)
+        if 1 not in types:
+            return False
+        stream.sendall(b"\x01")
+        if struct.unpack(">I", exact(4))[0] != 0:
+            return False
+        stream.sendall(b"\x01")
+        head = exact(24)
+        name_len = struct.unpack(">I", head[20:24])[0]
+        exact(name_len)
+        for down in (1, 0):
+            stream.sendall(struct.pack(">BBHI", 4, down, 0, keysym))
+            time.sleep(0.05)
+        return True
+    except (OSError, EOFError, IndexError):
+        return False
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def press_start_hotkey():
+    """Send Revo's Start hotkey (F1) so the macro starts."""
+    return send_vnc_key(0xFFBE)
+
+
+def consume_auto_f1():
+    """Return True once if the helper marked this session start as an auto-restart."""
+    sock = os.environ.get("RERDP_SOCK")
+    if not sock:
+        return False
+    marker = Path(os.path.dirname(sock)) / "revo-f1"
+    try:
+        marker.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def log_contains_since(path, offset, needle):
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            return needle in stream.read(262144)
+    except OSError:
+        return False
+
+
 def launch(profile):
     if not all(shutil.which(x) for x in ("flatpak", "xdotool", "xprop")) or not os.environ.get("DISPLAY"):
         raise ValueError("needs Flatpak, xdotool, xprop and an X11/XWayland display")
@@ -510,13 +607,42 @@ def launch(profile):
             f"--env=RERDP_REVO_MASK_LOG={log}", revo_id]
     changed = {}
     out = revo_log()
+    log_path = str(getattr(out, "name", "") or "")
+    log_offset = os.path.getsize(log_path) if log_path and os.path.exists(log_path) else 0
     proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
     def stop(_signal, _frame):
         proc.terminate()
     old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
+        auto_f1 = consume_auto_f1()
+        start_sent = not auto_f1
+        start_attempts = 0
+        sent_at = None
+        ready_at = None
+        launched_at = time.monotonic()
         while proc.poll() is None:
             retag_windows(profile, changed)
+            now = time.monotonic()
+            if auto_f1 and start_sent and start_attempts < 2:
+                if log_contains_since(log_path, log_offset, b"Starting Macro"):
+                    start_attempts = 2
+                elif now - sent_at >= 3.0 and press_start_hotkey():
+                    start_attempts += 1
+                    sent_at = now
+                    report("revo-start-hotkey", key="F1", attempt=start_attempts)
+                    print("ReRDP: sent Revo Start hotkey (F1)", flush=True)
+            elif auto_f1 and not start_sent:
+                ready = (log_contains_since(log_path, log_offset, b"focused key observer attached")
+                         or log_contains_since(log_path, log_offset, b"X11 XInput2 global hotkeys active"))
+                if ready:
+                    ready_at = ready_at or now
+                if (ready_at is not None and now - ready_at >= 1.0) or now - launched_at >= 30.0:
+                    start_sent = press_start_hotkey()
+                    if start_sent:
+                        start_attempts = 1
+                        sent_at = now
+                        report("revo-start-hotkey", key="F1", attempt=1)
+                        print("ReRDP: sent Revo Start hotkey (F1)", flush=True)
             time.sleep(0.25)
         return proc.returncode
     finally:

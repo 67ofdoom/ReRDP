@@ -76,6 +76,29 @@ class Analyze(unittest.TestCase):
             finally:
                 diagnose.LOG_DIR = old
 
+    def test_mixed_gpu_and_gpu_permission_warnings(self):
+        self.assertIn("Session account cannot open GPU devices",
+                      self.titles(gpu_groups_ok=False))
+        logs = diagnose.log_flags("failed to open /dev/dri/card0: Permission denied")
+        self.assertIn("Session account cannot open GPU devices", self.titles(logs=logs))
+        logs = diagnose.log_flags("Built without GBM support")
+        self.assertIn("Hardware GPU rendering is unavailable", self.titles(logs=logs))
+        self.assertIn("Mixed NVIDIA and other GPU detected", self.titles(mixed_gpus=True))
+
+    def test_cordial_fps_reads_latest_health_line(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "user" / "cordial.log"
+            log.parent.mkdir()
+            log.write_text("health: 100 presents in 30s, median_fps=57; old median_fps=40\n"
+                           "health: 200 presents in 30s, median_fps=60;\n")
+            old = diagnose.LOG_DIR
+            diagnose.LOG_DIR = root
+            try:
+                self.assertEqual(diagnose.cordial_fps("user"), 60)
+                self.assertIsNone(diagnose.cordial_fps("missing"))
+            finally:
+                diagnose.LOG_DIR = old
+
     def test_sober_mode_does_not_report_cordial_problems(self):
         titles = self.titles(client="sober", cordial_installed=False, build=False)
         self.assertNotIn("Cordial is not installed", titles)

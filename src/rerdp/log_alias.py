@@ -6,7 +6,7 @@ import socket
 
 MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 UUID_PATH = "/sys/class/dmi/id/product_uuid"
-ALIAS_RE = re.compile(r"[A-Za-z]{2,64}")
+ALIAS_RE = re.compile(r"[A-Za-z]{4,64}")
 
 _WORDS1 = (
     "Amber", "Arctic", "Autumn", "Azure", "Bold", "Brave", "Bright", "Bronze", "Calm", "Cobalt",

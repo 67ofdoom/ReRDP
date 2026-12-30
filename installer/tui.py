@@ -151,15 +151,37 @@ def package_manager_command(pm, which=None):
     return next((cmd for cmd in commands.get(pm, ()) if which(cmd)), None)
 
 
+FEDORA_IDS = {"fedora", "rhel", "centos", "rocky", "almalinux", "ol", "amzn",
+              "nobara", "ultramarine", "bazzite", "bluefin", "aurora", "silverblue",
+              "kinoite", "sericea", "onyx"}
+ARCH_IDS = {"arch", "manjaro", "endeavouros", "cachyos", "garuda", "artix"}
+DEBIAN_IDS = {"debian", "ubuntu", "linuxmint", "pop", "elementary", "zorin", "kali"}
+ATOMIC_IDS = {"bazzite", "bluefin", "aurora", "silverblue", "kinoite", "sericea", "onyx"}
+
+
+def atomic_system(release=None, which=None, exists=None):
+    """True on rpm-ostree based Fedora atomic variants (Bazzite, Silverblue, Kinoite, ...)."""
+    rel = os_release() if release is None else release
+    ids = distro_ids(rel)
+    variant = str(rel.get("VARIANT_ID", "")).lower()
+    if ids & ATOMIC_IDS or variant in ATOMIC_IDS:
+        return True
+    exists = os.path.exists if exists is None else exists
+    if exists("/run/ostree-booted"):
+        return True
+    which = shutil.which if which is None else which
+    return bool(which("rpm-ostree")) and not bool(which("dnf") or which("dnf5"))
+
+
 def package_manager(release=None, which=None):
     """Detect the manager from distro identity; never substitute another manager on known distros."""
     which = shutil.which if which is None else which
     ids = distro_ids(release)
-    if ids & {"fedora", "rhel", "centos", "rocky", "almalinux", "ol", "amzn"}:
+    if ids & FEDORA_IDS:
         family = "dnf"
-    elif ids & {"arch", "manjaro", "endeavouros"}:
+    elif ids & ARCH_IDS:
         family = "pacman"
-    elif ids & {"debian", "ubuntu", "linuxmint", "pop", "elementary"}:
+    elif ids & DEBIAN_IDS:
         family = "apt"
     else:
         family = next((pm for pm in ("dnf", "pacman", "apt")
@@ -171,7 +193,7 @@ def packages_for(check_name, pm, packages, release=None):
     """Resolve package names that changed across supported releases."""
     rel = os_release() if release is None else release
     ids = distro_ids(rel)
-    if check_name == "VNC server (Xvnc)" and pm == "dnf" and "fedora" in ids:
+    if check_name == "VNC server (Xvnc)" and pm == "dnf" and (ids & FEDORA_IDS):
         try:
             major = int(rel.get("VERSION_ID", "0").split(".", 1)[0])
         except ValueError:
@@ -186,6 +208,32 @@ SIMULATED_MISSING = set()
 
 def have(cmd):
     return cmd not in SIMULATED_MISSING and shutil.which(cmd) is not None
+
+
+def flatpak_spawn_ok():
+    """Find the Flatpak host bridge even when a distro installs it outside /usr/bin."""
+    if "flatpak-spawn" in SIMULATED_MISSING:
+        return False
+    for path in ("/usr/bin/flatpak-spawn", "/usr/local/bin/flatpak-spawn",
+                 "/usr/libexec/flatpak-xdg-utils/flatpak-spawn",
+                 "/usr/lib/flatpak-xdg-utils/flatpak-spawn",
+                 "/usr/libexec/flatpak-spawn"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return True
+    if shutil.which("flatpak-spawn"):
+        return True
+    if shutil.which("dpkg-query"):
+        try:
+            listed = subprocess.run(["dpkg-query", "-L", "flatpak-xdg-utils"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, check=False, timeout=5).stdout
+            for line in (listed or "").splitlines():
+                if os.path.basename(line.strip()) == "flatpak-spawn" \
+                        and os.path.isfile(line.strip()) and os.access(line.strip(), os.X_OK):
+                    return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
 
 
 def adw_ok():
@@ -226,7 +274,7 @@ CHECKS = [
     ("xauth", cmd_check("xauth"), {"dnf": ["xorg-x11-xauth"], "pacman": ["xorg-xauth"], "apt": ["xauth"]}),
     ("xdpyinfo", cmd_check("xdpyinfo"), {"dnf": ["xdpyinfo"], "pacman": ["xorg-xdpyinfo"], "apt": ["x11-utils"]}),
     ("Flatpak", cmd_check("flatpak"), {"dnf": ["flatpak"], "pacman": ["flatpak"], "apt": ["flatpak"]}),
-    ("Flatpak host bridge", cmd_check("flatpak-spawn"),
+    ("Flatpak host bridge", flatpak_spawn_ok,
      {"dnf": ["flatpak-spawn"], "pacman": ["flatpak-xdg-utils"], "apt": ["flatpak-xdg-utils"]}),
     ("Cordial window masking (xdotool)", cmd_check("xdotool"),
      {"dnf": ["xdotool"], "pacman": ["xdotool"], "apt": ["xdotool"]}),
@@ -254,11 +302,25 @@ DESKTOPS = {
         "dnf": ["xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop", "xfce4-settings", "xfce4-terminal", "Thunar"],
         "pacman": ["thunar", "xfce4-panel", "xfce4-session", "xfce4-settings", "xfce4-terminal", "xfdesktop", "xfwm4"],
         "apt": ["xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop4", "xfce4-settings", "xfce4-terminal", "thunar"]}),
+    "cinnamon": ("Cinnamon", "cinnamon-session", {
+        "dnf": ["cinnamon-session", "cinnamon", "muffin", "cinnamon-desktop",
+                "cinnamon-settings-daemon", "cinnamon-control-center", "nemo", "gnome-terminal"],
+        "pacman": ["cinnamon-session", "cinnamon", "muffin", "cinnamon-desktop",
+                   "cinnamon-settings-daemon", "cinnamon-control-center", "nemo", "gnome-terminal"],
+        "apt": ["cinnamon-core"]}),
+    "lxqt": ("LXQt", "lxqt-session", {
+        "dnf": ["lxqt-session", "lxqt-panel", "lxqt-runner", "lxqt-config", "lxqt-globalkeys",
+                "openbox", "qterminal", "pcmanfm-qt"],
+        "pacman": ["lxqt-session", "lxqt-panel", "lxqt-runner", "lxqt-config", "lxqt-globalkeys",
+                   "openbox", "qterminal", "pcmanfm-qt"],
+        "apt": ["lxqt-core"]}),
 }
 
 
-def install_cmd(pm, pkgs):
+def install_cmd(pm, pkgs, atomic=False):
     command = package_manager_command(pm)
+    if pm == "dnf" and atomic:
+        return ["rpm-ostree", "install", "--idempotent", "--allow-inactive", "--apply-live", *pkgs]
     if pm == "dnf":
         return [command or "dnf", "install", "-y", "--setopt=install_weak_deps=False", *pkgs]
     if pm == "pacman":
@@ -310,7 +372,9 @@ def do_install(args):
     # Demo install: always behave like a first install, even when ReRDP is already there.
     existing = None if os.environ.get("RERDP_DEMO_INSTALL") == "1" else installer.current_version()
     pm_cmd = package_manager_command(pm) if pm else None
-    print(f"  System: {rel.get('PRETTY_NAME', 'Linux')}   Package manager: {pm_cmd or 'not found'}")
+    atomic = atomic_system(rel)
+    manager_label = "rpm-ostree (atomic)" if atomic and pm == "dnf" else (pm_cmd or "not found")
+    print(f"  System: {rel.get('PRETTY_NAME', 'Linux')}   Package manager: {manager_label}")
     print()
     if existing:
         label = f"Reinstall {VERSION}" if existing == VERSION else f"Update {existing} to {VERSION}"
@@ -348,9 +412,10 @@ def do_install(args):
     if want is None:
         if not installed:
             pick = menu("Which desktop should your sessions use?",
-                        [("MATE", "recommended, classic and stable"), ("Xfce", "lighter on memory and CPU"),
-                         ("Both", "choose per session later")])
-            want = ["mate", "xfce", "both"][pick]
+                        [("MATE", "recommended, classic and stable"), ("Xfce", "light"),
+                         ("Cinnamon", "for non-advanced Linux users"), ("LXQt", "very very light"),
+                         ("All", "install every supported desktop")])
+            want = ["mate", "xfce", "cinnamon", "lxqt", "all"][pick]
         elif len(installed) == 1 and not args.yes:
             other = "xfce" if installed[0] == "mate" else "mate"
             pick = menu(f"{DESKTOPS[installed[0]][0]} is installed. Add {DESKTOPS[other][0]} too?",
@@ -358,7 +423,10 @@ def do_install(args):
             want = other if pick == 1 else "none"
         else:
             want = "none"
-    for k in (["mate", "xfce"] if want == "both" else [want] if want in DESKTOPS else []):
+    targets = (list(DESKTOPS) if want == "all" else
+               ["mate", "xfce"] if want == "both" else
+               [want] if want in DESKTOPS else [])
+    for k in targets:
         if not desk.get(k):
             plan.append((DESKTOPS[k][0] + " desktop", DESKTOPS[k][2].get(pm, [])))
     banner()
@@ -366,12 +434,14 @@ def do_install(args):
     cmds = []
     if plan and pm == "apt":
         cmds.append([package_manager_command(pm) or "apt-get", "update"])
+    if plan and atomic and pm == "dnf":
+        print("  " + yellow("Atomic system detected. Missing packages will be layered with rpm-ostree.") + "\n")
     for _what, pk in plan:
-        cmds.append(install_cmd(pm, pk))
+        cmds.append(install_cmd(pm, pk, atomic=atomic))
     width = max(50, min(shutil.get_terminal_size((100, 24)).columns - 6, 100))
     for c in cmds:
         print(textwrap.fill("$ " + " ".join(c), width=width, initial_indent="   ", subsequent_indent="       ", break_long_words=False))
-    print(f"   {dim('$')} install ReRDP {VERSION} into /usr/lib/rerdp  (keeps your sessions and settings)\n")
+    print(f"   {dim('$')} install ReRDP {VERSION} into {installer.LIB}  (keeps your sessions and settings)\n")
     patched = True
     if not args.yes:
         print("  " + bold("TigerVNC build") + "\n")
@@ -399,6 +469,10 @@ def do_install(args):
         print("  " + bold("Re-checking") + "\n")
         missing, desk = show_checks(pm)
         if missing or not any(desk.values()):
+            if atomic and pm == "dnf":
+                print("  " + yellow("Packages were layered with rpm-ostree. Reboot, then run ./install.sh again "
+                                    "to finish installing ReRDP.") + "\n")
+                return 0
             print("  " + red("Something is still missing, so ReRDP was not installed.") + "\n")
             if any(name.startswith("GTK 4 + libadwaita") for name, _pkgs in missing):
                 print("  " + yellow("ReRDP needs libadwaita 1.5 or newer. Check that your distro's enabled repositories provide it.") + "\n")
@@ -463,7 +537,7 @@ def main():
     ap.add_argument("--uninstall", action="store_true", help="remove the application (sessions and accounts are kept)")
     ap.add_argument("--check", action="store_true", help="only report what is missing")
     ap.add_argument("--yes", action="store_true", help="no questions: install what is missing, MATE if no desktop exists")
-    ap.add_argument("--desktop", choices=["mate", "xfce", "both", "none"], help="which desktop to install if missing")
+    ap.add_argument("--desktop", choices=["mate", "xfce", "cinnamon", "lxqt", "both", "all", "none"], help="which desktop to install if missing")
     ap.add_argument("--dry-run", action="store_true", help="show the package commands without running them")
     ap.add_argument("--simulate-missing", default="", help="testing aid: pretend these commands are missing")
     args = ap.parse_args()

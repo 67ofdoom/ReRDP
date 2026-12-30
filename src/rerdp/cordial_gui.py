@@ -17,7 +17,8 @@ APP_ID = "org.rerdp.CordialProfiles"
 
 
 def rerdp_command(*args):
-    exe = "/usr/bin/rerdp" if os.path.exists("/usr/bin/rerdp") else None
+    from . import paths
+    exe = paths.BIN if os.path.exists(paths.BIN) else None
     return ([exe] if exe else [sys.executable, "-m", "rerdp"]) + list(args)
 
 

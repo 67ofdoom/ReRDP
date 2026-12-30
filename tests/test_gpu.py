@@ -69,6 +69,33 @@ class GameGpu(unittest.TestCase):
             self.assertEqual(helper.session_gpu_plan("/dev/dri/renderD128", "auto"),
                              ("/dev/dri/renderD128", "auto"))
 
+    def test_mixed_gpus_use_one_gpu_for_xvnc_and_games(self):
+        amd, nv = "/dev/dri/renderD128", "/dev/dri/renderD129"
+        def link(path):
+            return "/drivers/" + ("nvidia" if "renderD129" in path else "amdgpu")
+        with patch("os.readlink", side_effect=link):
+            with patch("glob.glob", return_value=[amd, nv]):
+                self.assertEqual(helper.session_gpu_plan("auto", "auto"), (nv, nv))
+                self.assertEqual(helper.session_gpu_plan(amd, nv), (nv, nv))
+                self.assertEqual(helper.session_gpu_plan(nv, "auto"), (nv, nv))
+                self.assertEqual(helper.session_gpu_plan("auto", amd), (amd, amd))
+                self.assertEqual(helper.session_gpu_plan("off", nv), ("off", nv))
+            for only in (amd, nv):
+                with patch("glob.glob", return_value=[only]):
+                    self.assertEqual(helper.session_gpu_plan("auto", "auto"), ("auto", "auto"))
+
+    def test_session_user_is_added_to_gpu_groups(self):
+        import types
+        with patch("glob.glob", return_value=["/dev/dri/renderD128", "/dev/dri/card1"]), \
+                patch.object(helper, "_group_exists", return_value=True), \
+                patch("os.getgrouplist", return_value=[1001]), \
+                patch("grp.getgrgid", return_value=types.SimpleNamespace(gr_name="rerdp1")), \
+                patch.object(helper, "run") as run:
+            helper._ensure_gpu_groups("rerdp1", 1001)
+        cmds = [call.args[0] for call in run.call_args_list]
+        self.assertIn(["usermod", "-aG", "video", "rerdp1"], cmds)
+        self.assertIn(["usermod", "-aG", "render", "rerdp1"], cmds)
+
     def test_start_passes_the_choice_to_the_helper(self):
         with patch.object(client, "call", return_value={}) as call, \
                 patch.object(client, "push_autostart"), \

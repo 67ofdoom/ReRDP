@@ -157,6 +157,21 @@ class WebhookLogs(unittest.TestCase):
             body = tar.extractfile("session.log").read().decode()
         self.assertNotIn("rt1", body)
 
+    def test_attachment_includes_usage_snapshot(self):
+        import io as fileio
+        import tarfile
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "rt1"
+            folder.mkdir()
+            (folder / "session.log").write_text("session line\n")
+            with patch.object(W, "LOG_DIR", root), \
+                    patch.object(W, "usage_info", return_value="GPU: 42%\nSession CPU: 3.0%"):
+                name, blob = W.logs_attachment("rt1")
+        self.assertEqual(name, "rerdp-logs.tar.gz")
+        with tarfile.open(fileobj=fileio.BytesIO(blob)) as tar:
+            info = tar.extractfile("info.txt").read().decode()
+        self.assertIn("usage:\nGPU: 42%\nSession CPU: 3.0%", info)
+
     def test_missing_logs_and_bad_names_attach_nothing(self):
         with tempfile.TemporaryDirectory() as root, patch.object(W, "LOG_DIR", root):
             self.assertIsNone(W.logs_attachment("rt1"))
@@ -276,12 +291,48 @@ class AnonymousReports(unittest.TestCase):
         self.assertEqual(form.call_args.kwargs["install"], "abcd1234efgh")
 
     def test_upload_failure_is_reported_without_the_url(self):
-        with patch.object(R, "ENDPOINT", "https://usebasin.test/f/abc"), \
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(settings, "PATH", home + "/settings.json"), \
+                patch.object(R, "ENDPOINT", "https://usebasin.test/f/abc"), \
                 patch.object(W, "logs_attachment", return_value=("x.tar.gz", b"d")), \
                 patch.object(R, "_form", side_effect=OSError("boom")):
             result = R.send("rt1")
-        self.assertEqual(result.status, "retry")
-        self.assertNotIn("usebasin", repr(result))
+            self.assertEqual(result.status, "retry")
+            self.assertTrue(result.queued)
+            self.assertEqual(R.pending_count(), 1)
+            self.assertNotIn("usebasin", repr(result))
+            with patch.object(R, "_form", return_value=W.Delivery("ok")):
+                sent, _wait = R.flush_pending()
+            self.assertEqual(sent, 1)
+            self.assertEqual(R.pending_count(), 0)
+
+    def test_queued_reports_keep_old_logs_and_retry(self):
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(settings, "PATH", home + "/settings.json"), \
+                patch.object(R, "ENDPOINT", "https://worker.test/report"), \
+                patch.object(W, "logs_attachment", return_value=("old.tar.gz", b"old")), \
+                patch.object(R, "_form", side_effect=OSError("offline")):
+            first = R.send("rt1", kind="error", detail="old bug")
+            self.assertTrue(first.queued)
+            with patch.object(R, "ENDPOINT", "https://worker.test/report"), \
+                    patch.object(R, "_form", return_value=W.Delivery("ok")) as form:
+                sent, wait = R.flush_pending()
+            self.assertEqual(sent, 1)
+            self.assertEqual(wait, 0)
+            self.assertEqual(form.call_args.kwargs["detail"], "old bug")
+            self.assertEqual(form.call_args.args[2], ("old.tar.gz", b"old"))
+
+    def test_queued_report_is_kept_on_second_failure(self):
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(settings, "PATH", home + "/settings.json"), \
+                patch.object(R, "ENDPOINT", "https://worker.test/report"), \
+                patch.object(W, "logs_attachment", return_value=("x.tar.gz", b"d")), \
+                patch.object(R, "_form", side_effect=OSError("offline")):
+            R.send("rt1", kind="periodic")
+            sent, wait = R.flush_pending()
+            self.assertEqual(sent, 0)
+            self.assertGreaterEqual(wait, 60)
+            self.assertEqual(R.pending_count(), 1)
 
     def test_periodic_upload_every_ten_minutes(self):
         with tempfile.TemporaryDirectory() as home, patch.object(settings, "PATH", home + "/settings.json"):

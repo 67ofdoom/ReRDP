@@ -60,12 +60,33 @@ class RecoveryTests(unittest.TestCase):
     def test_default_off_strict_boolean_and_persistence(self):
         with tempfile.TemporaryDirectory() as home, patch.object(settings, "PATH", home + "/settings.json"):
             self.assertFalse(settings.load()["auto_restart"])
-            Path(settings.PATH).write_text(json.dumps({"auto_restart": "yes"}))
+            self.assertFalse(settings.load()["revo_f1_after_restart"])
+            Path(settings.PATH).write_text(json.dumps({"auto_restart": "yes", "revo_f1_after_restart": "yes"}))
             self.assertFalse(settings.load()["auto_restart"])
+            self.assertFalse(settings.load()["revo_f1_after_restart"])
             state = settings.load()
             state["auto_restart"] = True
+            state["revo_f1_after_restart"] = True
             settings.save(state)
             self.assertTrue(settings.load()["auto_restart"])
+            self.assertTrue(settings.load()["revo_f1_after_restart"])
+
+    def test_auto_restart_f1_flag_only_when_enabled(self):
+        from rerdp import client
+        with tempfile.TemporaryDirectory() as home, patch.object(settings, "PATH", home + "/settings.json"):
+            state = settings.load()
+            state["revo_f1_after_restart"] = True
+            settings.save(state)
+            with patch.object(client, "push_autostart"), \
+                    patch.object(client, "gpu_mode", return_value="auto"), \
+                    patch.object(client, "game_gpu", return_value="auto"), \
+                    patch.object(client, "call", return_value={"ok": True}) as call, \
+                    patch("rerdp.webhook.ensure_monitor"):
+                client.start("rerdp1", auto_restarted=True)
+                self.assertIn("--revo-f1", call.call_args.args)
+                call.reset_mock()
+                client.start("rerdp1")
+                self.assertNotIn("--revo-f1", call.call_args.args)
 
     def test_recovery_notice_requires_master_webhook_switch(self):
         for enabled in (False, True):

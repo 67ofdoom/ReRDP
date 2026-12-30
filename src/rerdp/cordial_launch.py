@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -252,6 +253,21 @@ def write_frame_limit_flags(profile, app_id, fps, home=None):
     return str(target)
 
 
+def _cordial_log_handle():
+    """Open the session's Cordial log when the helper created it for this account."""
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None
+    directory = os.path.join("/var/log/rerdp", user)
+    if not os.path.isdir(directory):
+        return None
+    try:
+        return open(os.path.join(directory, "cordial.log"), "ab", buffering=0)
+    except OSError:
+        return None
+
+
 def launch_profile(name, uri=None, download=False):
     """Claim the shared profile, run Cordial alone, then release it."""
     if not name or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in name):
@@ -337,55 +353,61 @@ def launch_profile(name, uri=None, download=False):
             env["CORDIAL_FLAGS"] = flags_file
         if render == "software":
             env["VK_LOADER_DRIVERS_SELECT"] = "lvp_icd.x86_64.json"
-        for attempt in (1, 2):
-            started = time.monotonic()
-            child = subprocess.Popen(command, env=env)
-            if uri and attempt == 1 and shutil.which("xdotool"):
-                def arrive():
-                    # Bee Swarm can stay on Loading unless the pointer moves while it joins.
-                    for _ in range(16):
-                        subprocess.run(["xdotool", "mousemove_relative", "--", "1", "0"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                        time.sleep(0.25)
-                        subprocess.run(["xdotool", "mousemove_relative", "--", "-1", "0"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                        time.sleep(0.25)
-                threading.Thread(target=arrive, daemon=True).start()
-            changed, stop_masking = {}, threading.Event()
+        log_handle = _cordial_log_handle()
+        try:
+            for attempt in (1, 2):
+                started = time.monotonic()
+                child = subprocess.Popen(command, env=env, **(
+                    {} if log_handle is None else {"stdout": log_handle, "stderr": log_handle}))
+                if uri and attempt == 1 and shutil.which("xdotool"):
+                    def arrive():
+                        # Bee Swarm can stay on Loading unless the pointer moves while it joins.
+                        for _ in range(16):
+                            subprocess.run(["xdotool", "mousemove_relative", "--", "1", "0"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            time.sleep(0.25)
+                            subprocess.run(["xdotool", "mousemove_relative", "--", "-1", "0"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            time.sleep(0.25)
+                    threading.Thread(target=arrive, daemon=True).start()
+                changed, stop_masking = {}, threading.Event()
 
-            def mask(child=child, changed=changed, stop_masking=stop_masking):
-                while not stop_masking.is_set() and child.poll() is None:
-                    try:
-                        cordial_compat.retag_windows(name, changed)
-                    except Exception:
-                        pass
-                    stop_masking.wait(0.25)
+                def mask(child=child, changed=changed, stop_masking=stop_masking):
+                    while not stop_masking.is_set() and child.poll() is None:
+                        try:
+                            cordial_compat.retag_windows(name, changed)
+                        except Exception:
+                            pass
+                        stop_masking.wait(0.25)
 
-            threading.Thread(target=mask, daemon=True).start()
-            stopped = threading.Event()
+                threading.Thread(target=mask, daemon=True).start()
+                stopped = threading.Event()
 
-            def stop(_signum, _frame, child=child, stopped=stopped):
-                stopped.set()
-                child.terminate()
+                def stop(_signum, _frame, child=child, stopped=stopped):
+                    stopped.set()
+                    child.terminate()
 
-            old = {s: signal.signal(s, stop) for s in (signal.SIGINT, signal.SIGTERM)}
-            try:
-                code = child.wait()
-            finally:
-                stop_masking.set()
-                cordial_compat.restore_windows(changed)
-                for s, handler in old.items():
-                    signal.signal(s, handler)
-            log(f"Cordial for {name} exited with {code}")
-            if code == 0 or stopped.is_set() or attempt == 2 or render != "auto":
-                return code or 0
-            if time.monotonic() - started > 15:
-                return code
-            # AMD/RADV sessions without DRI3 can segfault in Vulkan presentation
-            # at startup (upstream #172). Retry once on Mesa's software Vulkan.
-            log("Cordial failed at startup; retrying once with software Vulkan")
-            env = dict(env, VK_LOADER_DRIVERS_SELECT="lvp_icd.x86_64.json")
-        return 1
+                old = {s: signal.signal(s, stop) for s in (signal.SIGINT, signal.SIGTERM)}
+                try:
+                    code = child.wait()
+                finally:
+                    stop_masking.set()
+                    cordial_compat.restore_windows(changed)
+                    for s, handler in old.items():
+                        signal.signal(s, handler)
+                log(f"Cordial for {name} exited with {code}")
+                if code == 0 or stopped.is_set() or attempt == 2 or render != "auto":
+                    return code or 0
+                if time.monotonic() - started > 15:
+                    return code
+                # AMD/RADV sessions without DRI3 can segfault in Vulkan presentation
+                # at startup (upstream #172). Retry once on Mesa's software Vulkan.
+                log("Cordial failed at startup; retrying once with software Vulkan")
+                env = dict(env, VK_LOADER_DRIVERS_SELECT="lvp_icd.x86_64.json")
+            return 1
+        finally:
+            if log_handle is not None:
+                log_handle.close()
     finally:
         try:
             client.profile_release(name, token)

@@ -64,10 +64,11 @@ def main():
     home = Path.home()
     if home.is_symlink() or not home.is_dir():
         return 1
+    bin_path = os.environ.get("RERDP_BIN") or "/usr/bin/rerdp"
     for relative in (".local/share/applications", "Desktop"):
         base = safe_dir(home / relative)
-        write(base / "rerdp-cordial.desktop", ENTRY)
-        write(base / "rerdp-revo.desktop", REVO)
+        write(base / "rerdp-cordial.desktop", ENTRY.replace("/usr/bin/rerdp", bin_path))
+        write(base / "rerdp-revo.desktop", REVO.replace("/usr/bin/rerdp", bin_path))
     apps = safe_dir(home / ".local/share/applications")
     hidden = dict(HIDDEN)
     flatpak = shutil.which("flatpak")

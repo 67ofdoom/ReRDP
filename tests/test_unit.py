@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -169,13 +170,36 @@ class SessionUsage(unittest.TestCase):
 
     def test_usage_format_is_compact_and_handles_first_cpu_sample(self):
         from rerdp.client import calculate_session_usage, format_runtime, format_session_usage
-        usage, _sample = calculate_session_usage(
+        usage, _ = calculate_session_usage(
             [{"username": "rerdp1", "uid": 1201, "running": True}],
             [{"pid": 11, "uid": 1201, "comm": "Xvnc", "starttime": 100, "cpu_ticks": 150, "rss_pages": 256}],
-            previous=None, now=12.0, clock_ticks=100, page_size=4096, cpu_count=1)
+            now=12.0, clock_ticks=100, page_size=4096, cpu_count=1,
+            gpu={"gpu_percent": 40, "per_pid": {11: {"gpu_percent": 25, "vram_bytes": 1024 ** 3}}})
+        self.assertEqual(usage["per_session"]["rerdp1"]["gpu_percent"], 25)
+        self.assertEqual(usage["per_session"]["rerdp1"]["vram_bytes"], 1024 ** 3)
         self.assertIsNone(usage["cpu_percent"])
         self.assertEqual(format_runtime(3661), "1:01:01")
         self.assertEqual(format_session_usage(usage), "All sessions · CPU - · RAM 1.0 MB")
+        usage["gpu"] = {"gpu_percent": 25, "vram_used": 1024 ** 3, "vram_total": 4 * 1024 ** 3}
+        self.assertEqual(format_session_usage(usage),
+                         "All sessions · CPU - · RAM 1.0 MB · GPU 25% · VRAM 1.0 GB / 4.0 GB")
+
+    def test_gpu_usage_reads_sysfs_and_nvidia_smi(self):
+        from rerdp import client
+        with tempfile.TemporaryDirectory() as tmp:
+            card = pathlib.Path(tmp) / "card1" / "device"
+            card.mkdir(parents=True)
+            (card / "gpu_busy_percent").write_text("40\n")
+            (card / "mem_info_vram_used").write_text(str(512 * 1024 ** 2) + "\n")
+            (card / "mem_info_vram_total").write_text(str(1024 ** 3) + "\n")
+            smi = types.SimpleNamespace(stdout="20, 1024, 4096\n", returncode=0)
+            with patch.object(client.glob, "glob", return_value=[str(card)]), \
+                    patch.object(client.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                    patch.object(client.subprocess, "run", return_value=smi):
+                gpu = client.gpu_usage(force=True)
+        self.assertEqual(gpu["gpu_percent"], 40)
+        self.assertEqual(gpu["vram_used"], 512 * 1024 ** 2 + 1024 ** 3)
+        self.assertEqual(gpu["vram_total"], 1024 ** 3 + 4 * 1024 ** 3)
 
 
 class StartupDefaults(unittest.TestCase):
@@ -406,12 +430,25 @@ class CordialStartup(unittest.TestCase):
         self.assertIn("session manager exited with status $rc", script)
         self.assertNotIn("xfce) SESSION=(startxfce4)", script)
 
+    def test_cinnamon_and_lxqt_are_wired_end_to_end(self):
+        from rerdp import helper
+        from rerdp import validate as V
+        launcher = os.path.join(os.path.dirname(__file__), "..", "src", "rerdp", "data", "session-launcher.sh")
+        with open(launcher, encoding="utf-8") as f:
+            script = f.read()
+        for desktop, command in (("cinnamon", "cinnamon-session"), ("lxqt", "lxqt-session")):
+            self.assertIn(desktop, V.DESKTOPS)
+            self.assertEqual(helper.DESKTOP_CMD[desktop], command)
+            self.assertIn(desktop, helper.DESKTOP_PROCESSES)
+            self.assertIn(command, script)
+        self.assertIn("cinnamon-session-binary", helper.DESKTOP_PROCESSES["cinnamon"])
+
     def test_compositor_migration_cannot_block_desktop_start(self):
         launcher = os.path.join(os.path.dirname(__file__), "..", "src", "rerdp", "data", "session-launcher.sh")
         with open(launcher, encoding="utf-8") as f:
             script = f.read()
-        self.assertEqual(script.count("timeout 10s dbus-run-session"), 4)
-        self.assertEqual(script.count("</dev/null >/dev/null 2>&1 &"), 4)
+        self.assertEqual(script.count("timeout 10s dbus-run-session"), 8)
+        self.assertEqual(script.count("</dev/null >/dev/null 2>&1 &"), 5)
         self.assertLess(script.index('echo "ReRDP: launching'), script.index('"${SESSION[@]}"; rc=$?'))
 
 
@@ -503,6 +540,12 @@ class LauncherGpuArgs(unittest.TestCase):
             script = f.read()
         self.assertIn("org.mate.background picture-filename", script)
         self.assertIn("/backdrop/screen0/monitorVNC-0/workspace", script)
+        self.assertIn("org.mate.screensaver lock-enabled false", script)
+        self.assertIn("org.mate.screensaver idle-activation-enabled false", script)
+        self.assertIn("xfce4-screensaver -p /lock/enabled", script)
+        self.assertIn("org.cinnamon.desktop.screensaver lock-enabled false", script)
+        self.assertIn("org.gnome.desktop.screensaver lock-enabled false", script)
+        self.assertIn("xset s off -dpms", script)
         # A theme or desktop reset puts the stock photo back; the marker made
         # that permanent. Apply every session instead.
         self.assertNotIn("-wallpaper-set", script)
@@ -720,7 +763,30 @@ class EulaAndGpu(unittest.TestCase):
             self.assertEqual(client.card_gpu_label("rt1"), "Software")
 
 
+class SessionOrderSetting(unittest.TestCase):
+    def test_session_order_is_saved_and_validated(self):
+        from rerdp import settings
+        with tempfile.TemporaryDirectory() as home:
+            with patch.object(settings, "PATH", os.path.join(home, "settings.json")):
+                state = settings.load()
+                self.assertEqual(state["session_order"], [])
+                state["session_order"] = ["rt2", "rt1"]
+                settings.save(state)
+                self.assertEqual(settings.load()["session_order"], ["rt2", "rt1"])
+                with open(settings.PATH) as stream:
+                    data = json.load(stream)
+                data["session_order"] = "bad"
+                with open(settings.PATH, "w") as stream:
+                    json.dump(data, stream)
+                self.assertEqual(settings.load()["session_order"], [])
+
+
 class RuntimeTick(unittest.TestCase):
+    def test_cordial_profile_form_presents_on_picker_dialog(self):
+        text = pathlib.Path(__file__).resolve().parents[1].joinpath("src/rerdp/gui.py").read_text()
+        self.assertIn("self.d.present(self.parent)", text)
+        self.assertIn("parent=self.d", text)
+        self.assertIn("def open_form(self, profile=None):", text)
     """The main window refreshes every second so runtime labels show 1s, 2s, 3s..."""
 
     def test_main_window_refreshes_every_second(self):
@@ -728,6 +794,21 @@ class RuntimeTick(unittest.TestCase):
         text = path.read_text()
         self.assertIn("GLib.timeout_add_seconds(1,", text)
         self.assertIn("GLib.timeout_add_seconds(self._preview_interval, self.refresh_previews)", text)
+
+
+class PackageManaged(unittest.TestCase):
+    def test_package_marker_blocks_self_update_and_rollback(self):
+        from rerdp import installer, paths
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "package-managed"), "w") as stream:
+                stream.write("pacman\n")
+            with patch.object(installer, "LIB", root), patch.object(paths, "LIB", root):
+                self.assertTrue(paths.package_managed())
+                self.assertTrue(installer.package_managed())
+                with self.assertRaises(installer.InstallError):
+                    installer.update_from_archive("/nonexistent.tar.gz")
+                with self.assertRaises(installer.InstallError):
+                    installer.rollback()
 
 
 if __name__ == "__main__":

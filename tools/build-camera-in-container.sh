@@ -16,7 +16,7 @@ case "$DISTRO" in
       openssl-devel pam-devel zlib-devel pixman-devel libXfont2-devel libxcvt-devel \
       libxshmfence-devel libxkbfile-devel xorg-x11-xtrans-devel xorg-x11-util-macros \
       xorg-x11-server-source xorg-x11-font-utils systemd-devel libepoxy-devel \
-      mesa-libGL-devel mesa-libEGL-devel libdrm-devel libjpeg-turbo-devel \
+      mesa-libGL-devel mesa-libEGL-devel mesa-libgbm-devel libdrm-devel libjpeg-turbo-devel \
       libXi-devel libXext-devel libXfixes-devel libXrender-devel \
       libXcursor-devel libXft-devel libXinerama-devel libXdamage-devel libXtst-devel \
       libxkbcommon-devel xkeyboard-config freetype-devel fontconfig-devel libpng-devel \
@@ -29,6 +29,7 @@ case "$DISTRO" in
       automake libtool pkg-config libssl-dev libpam0g-dev zlib1g-dev libpixman-1-dev \
       libxfont-dev libxcvt-dev libxshmfence-dev libxkbfile-dev xutils-dev xfonts-utils \
       libsystemd-dev libepoxy-dev libgl-dev libegl-dev libglx-dev libopengl-dev mesa-common-dev libdrm-dev libjpeg-dev xtrans-dev \
+      libgbm-dev \
       libxi-dev libxext-dev libxfixes-dev libxrender-dev libxcursor-dev \
       libxft-dev libxinerama-dev libxdamage-dev libxtst-dev libxkbcommon-dev xkb-data \
       libfreetype-dev libfontconfig-dev libpng-dev \

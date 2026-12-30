@@ -1,7 +1,11 @@
 """Known-problem checks for a session, shared by the helper and the GUI."""
 import os
+import re
+import time
 
 LOG_DIR = "/var/log/rerdp"
+_FPS_RE = re.compile(r"median_fps\s*[:=]\s*(\d+)")
+_RATE_RE = re.compile(r"\(([0-9.]+)/s\)")
 
 # Substrings that have shown up in real session logs. Kept as plain markers so a
 # future release can add one without touching the analysis flow.
@@ -16,7 +20,36 @@ MARKERS = {
     "refused_grab": "X11 pointer lock was refused",
     "egl_fail": "failed to create dri2 screen",
     "nvidia_null": "failed to load driver: nvidia-drm",
+    "dri_perm": "failed to open /dev/dri/card",
+    "dri3_fail": "DRI3 error: Could not get DRI3 device",
+    "gbm_missing": "Built without GBM support",
 }
+
+
+def cordial_fps(user):
+    """Return the latest Cordial median FPS read from this session's log, or None."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(user or "")):
+        return None
+    path = os.path.join(LOG_DIR, user, "cordial.log")
+    for candidate in (path, path + ".1"):
+        try:
+            if time.time() - os.path.getmtime(candidate) > 180:
+                continue
+            with open(candidate, "rb") as stream:
+                stream.seek(max(0, os.path.getsize(candidate) - 200_000))
+                text = stream.read().decode(errors="replace")
+        except OSError:
+            continue
+        matches = _FPS_RE.findall(text)
+        if matches:
+            return int(matches[-1])
+        rates = _RATE_RE.findall(text)
+        if rates:
+            try:
+                return int(round(float(rates[-1])))
+            except ValueError:
+                return None
+    return None
 
 
 def log_flags(text):
@@ -49,6 +82,24 @@ def analyze(facts):
                 + " Sober and other games can fall back to software rendering.",
                 "Session settings -> Session graphics: set Graphics to Automatic or a real GPU, "
                 "set Games use to Recommended, then restart the session.")
+    if facts.get("gpu_groups_ok") is False or logs.get("dri_perm"):
+        add("warning", "Session account cannot open GPU devices",
+            "The session log shows /dev/dri/card permission denied or the account is missing "
+            "the video or render group. Xvnc can fall back to software or crash when a game starts.",
+            "Update ReRDP to the latest version, then stop and start the session so it can add "
+            "the video and render groups.")
+    if not software and (logs.get("gbm_missing") or logs.get("dri3_fail")):
+        add("warning", "Hardware GPU rendering is unavailable",
+            "Xvnc could not initialize DRI3"
+            + (" because the bundled TigerVNC was built without GBM support." if logs.get("gbm_missing")
+               else ".")
+            + " Games may still render on the GPU, but the session desktop uses software presentation.",
+            "Reinstall the latest ReRDP / TigerVNC payload, or set Graphics to Software if you need stability.")
+    if facts.get("mixed_gpus"):
+        add("info", "Mixed NVIDIA and other GPU detected",
+            "ReRDP now keeps Xvnc and 3D apps on the same GPU to avoid cross-GPU DRI3 crashes. "
+            "Both sessions can use NVIDIA; the desktop uses the matching NVIDIA render node.",
+            "Leave Graphics on Automatic and restart running sessions after updating ReRDP.")
 
     if facts.get("client") == "sober":
         if not facts.get("sober_installed"):

@@ -12,7 +12,7 @@ class ValidationError(ValueError):
 _NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,30}[A-Za-z0-9._-])?")
 _USER = re.compile(r"[a-z][a-z0-9_-]{1,30}")
 _GEOM = re.compile(r"([0-9]{3,4})x([0-9]{3,4})")
-DESKTOPS = ("mate", "xfce")
+DESKTOPS = ("mate", "xfce", "cinnamon", "lxqt")
 RESERVED = frozenset("""root daemon bin sys sync games man lp mail news uucp proxy nobody backup list irc
 www-data sshd gdm sddm lightdm polkitd messagebus dbus rpc rpcuser postgres mysql admin wheel sudo users
 operator systemd-network systemd-resolve systemd-oom systemd-coredump chrony avahi colord geoclue

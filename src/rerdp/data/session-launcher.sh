@@ -2,7 +2,7 @@
 # ReRdp PoC: runs AS the session account. Starts Xvnc (Unix socket only, no TCP) and an
 # Xfce session on it. When Xfce ends (logout/crash) Xvnc is stopped too.
 # Environment: RERDP_DISPLAY (e.g. :93)  RERDP_SOCK (socket path)  [RERDP_GEOMETRY] [RERDP_NAME]
-#              [RERDP_DESKTOP = mate | xfce  (default mate)]
+#              [RERDP_DESKTOP = mate | xfce | cinnamon | lxqt  (default mate)]
 set -u
 # The session must use its own account's folders, whatever environment the helper was started from.
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
@@ -27,10 +27,11 @@ xauth -f "$XA" add "$RERDP_DISPLAY" . "$(mcookie)" 2>/dev/null
 
 # Socket mode 0666 is safe: its folder is 0700 + an ACL for the invoking user only, set by the helper.
 # (The helper used to ACL the socket itself, which root did through a path this account controls.)
-# Fixed macro-compatible desktop size, including sessions with older saved geometry.
+# Per-session resolution; default stays the macro-compatible 1366x768.
 # RERDP_XVNC is the bundled patched server when the camera fix is available; otherwise PATH.
 XVNC_BIN="${RERDP_XVNC:-Xvnc}"
-XVNC_ARGS=("$RERDP_DISPLAY" -geometry "1366x768" -depth 24
+GEOMETRY="${RERDP_GEOMETRY:-1366x768}"
+XVNC_ARGS=("$RERDP_DISPLAY" -geometry "$GEOMETRY" -depth 24
            -desktop "${RERDP_NAME:-ReRdp}" -auth "$XA" -SecurityTypes None
            -rfbport -1 -rfbunixpath "$RERDP_SOCK" -rfbunixmode 0666 -nolisten tcp
            -AcceptPointerEvents)
@@ -61,13 +62,27 @@ KEEPALIVE=$!
 # Remove WM decorations for Sober and Cordial. Cordial's client-side header
 # is hidden separately by cordial_launch.py; Motif hints cannot remove it.
 SOBER_WINDOW_PID=""
+NOTIFY_BLOCK_PID=""
 GRAPHICAL_SESSION_UNIT=""
+if [ "${RERDP_BLOCK_NOTIFICATIONS:-0}" = 1 ] && [ -n "${RERDP_NOTIFY_BLOCK:-}" ] && [ -f "$RERDP_NOTIFY_BLOCK" ]; then
+  NOTIFY_READY="$HOME/.config/rerdp/.notify-blocker-ready"
+  mkdir -p "${NOTIFY_READY%/*}"
+  rm -f "$NOTIFY_READY"
+  DISPLAY=$RERDP_DISPLAY XAUTHORITY=$XA DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+    RERDP_NOTIFY_READY="$NOTIFY_READY" python3 -I "$RERDP_NOTIFY_BLOCK" </dev/null >/dev/null 2>&1 &
+  NOTIFY_BLOCK_PID=$!
+  for _ in $(seq 20); do [ -e "$NOTIFY_READY" ] && break; sleep 0.1; done
+fi
 SOBER_WINDOW="${RERDP_SOBER_WINDOW:-$(dirname "${BASH_SOURCE[0]}")/sober-window.py}"
 if [ -f "$SOBER_WINDOW" ]; then
   DISPLAY=$RERDP_DISPLAY XAUTHORITY=$XA python3 -I "$SOBER_WINDOW" </dev/null &
   SOBER_WINDOW_PID=$!
 fi
 cleanup_helpers() {
+  if [ -n "$NOTIFY_BLOCK_PID" ]; then
+    kill "$NOTIFY_BLOCK_PID" 2>/dev/null || true
+    wait "$NOTIFY_BLOCK_PID" 2>/dev/null || true
+  fi
   if [ -n "$SOBER_WINDOW_PID" ]; then
     kill "$SOBER_WINDOW_PID" 2>/dev/null || true
     wait "$SOBER_WINDOW_PID" 2>/dev/null || true
@@ -83,6 +98,8 @@ case "${RERDP_DESKTOP:-mate}" in
   # startxfce4 is a wrapper that attempts to launch another X server. Xvnc
   # already owns this display, so start the desktop session manager directly.
   xfce) SESSION=(xfce4-session); DE=XFCE ;;
+  cinnamon) SESSION=(cinnamon-session); DE=X-Cinnamon ;;
+  lxqt) SESSION=(lxqt-session); DE=LXQt ;;
   *) echo "unknown desktop '${RERDP_DESKTOP}'" >&2; kill $KEEPALIVE $XVNC; exit 2 ;;
 esac
 export DISPLAY=$RERDP_DISPLAY XAUTHORITY=$XA XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=$DE
@@ -149,6 +166,50 @@ set_wallpaper() {
   esac
 }
 case "$DE" in MATE) restore_compositor mate ;; XFCE) restore_compositor xfce ;; esac
+disable_idle_lock() {
+  local kind="$1"
+  case "$kind" in
+    mate)
+      if command -v gsettings >/dev/null 2>&1; then
+        timeout 10s dbus-run-session -- bash -c '
+          gsettings set org.mate.screensaver lock-enabled false
+          gsettings set org.mate.screensaver idle-activation-enabled false
+        ' </dev/null >/dev/null 2>&1 || true
+      fi
+      ;;
+    xfce)
+      if command -v xfconf-query >/dev/null 2>&1; then
+        timeout 10s dbus-run-session -- bash -c '
+          xfconf-query -c xfce4-screensaver -p /lock/enabled -n -t bool -s false 2>/dev/null || true
+          xfconf-query -c xfce4-screensaver -p /saver/enabled -n -t bool -s false 2>/dev/null || true
+          xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/lock-screen-suspend-hibernate -n -t bool -s false 2>/dev/null || true
+        ' </dev/null >/dev/null 2>&1 || true
+      fi
+      ;;
+    cinnamon)
+      if command -v gsettings >/dev/null 2>&1; then
+        timeout 10s dbus-run-session -- bash -c '
+          gsettings set org.cinnamon.desktop.screensaver lock-enabled false 2>/dev/null || true
+          gsettings set org.cinnamon.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
+          gsettings set org.cinnamon.desktop.session idle-delay 0 2>/dev/null || true
+        ' </dev/null >/dev/null 2>&1 || true
+      fi
+      ;;
+    lxqt)
+      if command -v gsettings >/dev/null 2>&1; then
+        timeout 10s dbus-run-session -- bash -c '
+          gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
+          gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
+          gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
+        ' </dev/null >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
+  if command -v xset >/dev/null 2>&1; then
+    timeout 3s xset s off -dpms >/dev/null 2>&1 || true
+  fi
+}
+case "$DE" in MATE) disable_idle_lock mate ;; XFCE) disable_idle_lock xfce ;; X-Cinnamon) disable_idle_lock cinnamon ;; LXQt) disable_idle_lock lxqt ;; esac
 case "$DE" in MATE) set_wallpaper mate ;; XFCE) set_wallpaper xfce ;; esac
 start_session_services() {
   # Portal/browser processes are D-Bus activated, not children of the desktop.
@@ -176,8 +237,9 @@ echo "ReRDP: launching ${SESSION[0]} on $DISPLAY" >&2
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"   # the account's systemd user bus
   start_session_services
-  if [ -n "${RERDP_CORDIAL_SHORTCUT:-}" ] && [ -x /usr/bin/rerdp ]; then
-    /usr/bin/rerdp cordial-shims || echo "ReRDP: could not prepare Revo's Cordial shim" >&2
+  RERDP_BIN="${RERDP_BIN:-/usr/bin/rerdp}"
+  if [ -n "${RERDP_CORDIAL_SHORTCUT:-}" ] && [ -x "$RERDP_BIN" ]; then
+    "$RERDP_BIN" cordial-shims || echo "ReRDP: could not prepare Revo's Cordial shim" >&2
   fi
   timeout 10s systemctl --user start flatpak-session-helper.service \
     >/dev/null 2>&1 || true

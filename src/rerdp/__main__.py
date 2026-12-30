@@ -5,6 +5,7 @@ import os
 import sys
 
 from . import __version__, client
+from . import validate as V
 
 
 def cli(argv):
@@ -57,7 +58,7 @@ def cli(argv):
     c = sub.add_parser("create")
     c.add_argument("name")
     c.add_argument("--user")
-    c.add_argument("--desktop", choices=["mate", "xfce"], default="mate")
+    c.add_argument("--desktop", choices=list(V.DESKTOPS), default="mate")
     for v in ("start", "open"):
         sp = sub.add_parser(v)
         sp.add_argument("user")
