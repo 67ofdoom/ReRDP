@@ -270,6 +270,9 @@ def _cordial_log_handle():
 
 def launch_profile(name, uri=None, download=False):
     """Claim the shared profile, run Cordial alone, then release it."""
+    # Keep the supervisor alive when its terminal closes. Cordial is started in
+    # its own session below, so closing the terminal cannot send it a hangup.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if not name or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in name):
         raise ValueError("invalid profile name")
     uri = normalized_link(uri)
@@ -357,8 +360,11 @@ def launch_profile(name, uri=None, download=False):
         try:
             for attempt in (1, 2):
                 started = time.monotonic()
-                child = subprocess.Popen(command, env=env, **(
-                    {} if log_handle is None else {"stdout": log_handle, "stderr": log_handle}))
+                child = subprocess.Popen(
+                    command, env=env, stdin=subprocess.DEVNULL,
+                    stdout=log_handle if log_handle is not None else subprocess.DEVNULL,
+                    stderr=log_handle if log_handle is not None else subprocess.DEVNULL,
+                    start_new_session=True)
                 if uri and attempt == 1 and shutil.which("xdotool"):
                     def arrive():
                         # Bee Swarm can stay on Loading unless the pointer moves while it joins.
