@@ -277,9 +277,7 @@ class CreateDialog:
         self.err_group = errors
 
     def present(self):
-        self.picker.form = self
-        self.d.connect("closed", lambda *_: setattr(self.picker, "form", None))
-        self.d.present(self.parent)
+        self.d.present(self.win)
 
     def on_username_changed(self, row, _pspec=None):
         text = row.get_text()
