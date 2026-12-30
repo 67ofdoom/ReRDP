@@ -24,6 +24,25 @@ LABEL = re.compile(r"[\w .'-]{0,32}")
 MARKER = "ReRdp-managed"
 EPHEMERAL = {"runtime", "run", "logs", ".lock", "game-window.json"}
 
+ 
+def _mountinfo_unescape(value):
+    """Decode the octal escapes used for paths in /proc/*/mountinfo."""
+    return re.sub(r"\\\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def _is_mountpoint(path):
+    """Check mountpoints using mountinfo; stat-based ismount misses same-fs bind mounts."""
+    target = os.path.normpath(os.path.abspath(os.fspath(path)))
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as stream:
+            for line in stream:
+                fields = line.split()
+                if len(fields) >= 6 and _mountinfo_unescape(fields[4]) == target:
+                    return True
+    except OSError as exc:
+        raise ProfileError(f"could not inspect the mount table: {exc}") from exc
+    return False
+
 
 class ProfileError(Exception):
     pass
@@ -467,12 +486,12 @@ class Library:
             target = self._target(name, old, create=False)
         except ProfileError:
             return
-        if not os.path.ismount(target):
+        if not _is_mountpoint(target):
             return
         if self._account_lock_held(target):
             raise ProfileError("Cordial is still running for the previous claim")
         # Unmounting can uncover account-local data; never delete the target.
-        self.unmount(target)
+        self._unmount_view(target)
         if os.path.isdir(target) and os.listdir(target):
             self._quarantine_view(name, old)
 
@@ -484,7 +503,7 @@ class Library:
         deleting anything; the fresh view is created for the new mount.
         """
         current = self._target(name, uid, create=False)
-        if os.path.ismount(current):
+        if _is_mountpoint(current):
             raise ProfileError("that profile folder is already mounted")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         aside = current.with_name(f"{current.name}.local-{stamp}")
@@ -565,7 +584,7 @@ class Library:
 
     def target(self, name, uid):
         current = self._target(name, uid, create=True)
-        if os.path.ismount(current):
+        if _is_mountpoint(current):
             raise ProfileError("that profile folder is already mounted")
         if any(current.iterdir()):
             raise ProfileError("that account already has a Cordial profile with this name; "
@@ -629,12 +648,12 @@ class Library:
             if not token or claim.get("token") != token:
                 raise ProfileError("not the owner of this profile claim")
             target = self._target(name, int(claim["uid"]), create=False)
-            if not os.path.ismount(target):
+            if not _is_mountpoint(target):
                 raise ProfileError("the account profile folder is no longer mounted")
             if self._account_lock_held(target):
                 raise ProfileError("Cordial is still running for this profile")
             # Unmounting can uncover account-local data; never delete the target.
-            self.unmount(target)
+            self._unmount_view(target)
             for entry in EPHEMERAL:
                 stale = path / entry
                 if stale.is_dir() and not stale.is_symlink():
@@ -717,6 +736,15 @@ class Library:
 
     def mount(self, source, view):
         subprocess.run(["mount", "--bind", str(source), str(view)], check=True, timeout=30)
+
+    def _unmount_view(self, view):
+        """Remove every ReRDP bind mount stacked at this dedicated profile path."""
+        for _ in range(16):
+            if not _is_mountpoint(view):
+                return
+            self.unmount(view)
+        if _is_mountpoint(view):
+            raise ProfileError("too many stacked mounts at the account profile folder")
 
     def unmount(self, view):
         subprocess.run(["umount", str(view)], check=True, timeout=30)
